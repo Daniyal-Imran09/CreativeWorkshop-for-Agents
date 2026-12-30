@@ -78,8 +78,12 @@ class Clip:
         named = re.search(r"bt709|smpte170m|bt470bg|bt2020", look)
         old = named[0] in ("smpte170m", "bt470bg") if named else tall and int(tall[1]) < 720
         self.matrix = "smpte170m" if old and not hdr else "bt709"
+        # Some files only say that they are HDR. The conversion then needs the colours that HDR video has as a rule.
+        colours = re.search(r"([\w-]+)/([\w-]+)/(?:arib-std-b67|smpte2084)", look)
+        missing = "".join(f"setparams={name}," for name, value in zip(
+            ("colorspace=bt2020nc", "color_primaries=bt2020"), colours.groups() if colours else ()) if value in ("unknown", "bt2020c"))
         # Files that do not name their colours are read the way players show them.
-        self.look = (HDR_TO_SDR if hdr else "") + EVEN + ("" if named or hdr else f":in_color_matrix={self.matrix}") + ",setsar=1"
+        self.look = (missing + HDR_TO_SDR if hdr else "") + EVEN + ("" if named or hdr else f":in_color_matrix={self.matrix}") + ",setsar=1"
         first = subprocess.run([FFMPEG, "-v", "error", "-i", path, "-map", "0:V:0", "-frames:v", "1", "-vf", self.look,
                                 "-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe", "-"], capture_output=True).stdout
         head = re.match(rb"YUV4MPEG2 W(\d+) H(\d+) F(\d+):(\d+)", first)
@@ -106,6 +110,13 @@ class Clip:
             finally:
                 if process.poll() is None:      # the consumer stopped early
                     process.kill()
+
+    def encoder_stopped(self, message):
+        """The error to raise: the encoder also stops when the sound it copies from this file is damaged."""
+        if self.sounds and subprocess.run([FFMPEG, "-v", "error", "-xerror", "-i", self.path, "-map", "0:a", "-f", "null", "-"],
+                                          capture_output=True).returncode:
+            return damaged("the sound of this video is damaged or incomplete")
+        return RuntimeError(message)
 
     def survey(self, out_dir):
         """Read it once at a small size, for the time of every picture and the cuts between scenes."""
@@ -250,10 +261,10 @@ def smooth(path, settings, out_dir):
                     for picture in pictures:
                         writer.stdin.write(picture.tobytes())
             except BrokenPipeError as exc:
-                raise RuntimeError("the video encoder stopped before the last picture") from exc
+                raise clip.encoder_stopped("the video encoder stopped before the last picture") from exc
             if writer.returncode:
                 log.seek(0)
-                raise RuntimeError(log.read().decode("utf-8", "replace")[-300:])
+                raise clip.encoder_stopped(log.read().decode("utf-8", "replace")[-300:])
         out = os.path.join(out_dir, "video.mp4")
         os.replace(made, out)
     return {"path": out, "format": "mp4", "props": {
