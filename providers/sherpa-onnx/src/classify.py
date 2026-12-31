@@ -132,6 +132,7 @@ def classify(path, settings, out_dir):
         for index in np.flatnonzero(scores >= lowest):          # the few sounds that count, not all 527 of each piece
             kept.setdefault(int(index), {})[at] = float(scores[index])
     kept.pop(silence, None)
+    silent = silent and not kept
     sounds = []
     for index, heard in sorted(kept.items()):
         if wanted and index not in wanted:

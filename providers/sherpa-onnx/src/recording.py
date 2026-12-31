@@ -55,16 +55,26 @@ def _check_end(path):
                 raise cut_off()
 
 
+def _mono(piece):
+    """Mix the channels. Left and right can be opposites that cancel each other out; then the louder one counts."""
+    if piece.shape[1] == 1:
+        return piece[:, 0]
+    mix, energy = piece.sum(1) * np.float32(0.5 ** 0.5), np.square(piece).sum(0)      # as loud as FFmpeg mixes them
+    return piece[:, energy.argmax()] if np.square(mix).sum() < 0.01 * energy.max() else mix
+
+
 class Recording:
     def __init__(self, path):
         self.path, self.seconds = path, 0
         about = subprocess.run([FFMPEG, "-hide_banner", "-nostdin", "-i", path], capture_output=True, text=True,
                                encoding="utf-8", errors="replace").stderr
-        if not re.search(r"^\s*Stream #0:\d+.*?: Audio: ", about, re.MULTILINE):
+        sound = re.search(r"^\s*Stream #0:\d+.*?: Audio: (.*)", about, re.MULTILINE)
+        if not sound:
             if re.search(r"^\s*Stream #0:\d+", about, re.MULTILINE):
                 raise Refusal("audio.no-sound", "this file has no sound in it", "choose a file with sound")
             raise Refusal("audio.unreadable", "this is not a sound file, or it is damaged", "choose another file or export it again")
         _check_end(path)
+        self.channels = 1 if re.search(r" Hz, (mono|1 channels)", sound[1]) else 2      # a mono sound stays exactly as it is
         length = re.search(r"Duration: (\d+):(\d+):([\d.]+)", about)
         self.promised = (int(length[1]) * 3600 + int(length[2]) * 60 + float(length[3])
                          if length and "Estimating duration" not in about else 0)
@@ -74,14 +84,16 @@ class Recording:
 
     def pieces(self):
         """The start in seconds and the samples of each piece. The last one ends where the recording ends."""
-        args = [FFMPEG, "-v", "error", "-nostdin", "-xerror", "-i", self.path, "-map", "0:a:0", "-ac", "1", "-ar", str(RATE),
-                "-f", "f32le", "-"]
+        # Fill a late start and gaps with silence, so that times count from the start of the file.
+        args = [FFMPEG, "-v", "error", "-nostdin", "-xerror", "-i", self.path, "-map", "0:a:0",
+                "-af", "aresample=async=1:first_pts=0", "-ac", str(self.channels), "-ar", str(RATE), "-f", "f32le", "-"]
+        frame = 4 * self.channels
         with tempfile.TemporaryFile() as log, subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                                                stderr=log) as process:
             try:
-                piece, total, wanted = np.empty(0, np.float32), 0, PIECE
-                while raw := process.stdout.read(wanted * 4):
-                    new = np.frombuffer(raw[:len(raw) // 4 * 4], "<f4")
+                piece, total, wanted = np.empty((0, self.channels), np.float32), 0, PIECE
+                while raw := process.stdout.read(wanted * frame):
+                    new = np.frombuffer(raw[:len(raw) // frame * frame], "<f4").reshape(-1, self.channels)
                     if not np.isfinite(new).all():
                         raise cut_off()
                     total += len(new)
@@ -89,7 +101,7 @@ class Recording:
                         raise too_long()
                     piece, wanted = np.concatenate([piece, new])[-PIECE:], STEP
                     if total >= SHORTEST * RATE:
-                        yield (total - len(piece)) / RATE, piece
+                        yield (total - len(piece)) / RATE, _mono(piece)
                 failed = process.wait()
                 log.seek(0)
                 if failed or b"ended prematurely" in log.read():        # a cut MKV or WebM still ends with success

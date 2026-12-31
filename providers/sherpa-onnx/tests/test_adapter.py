@@ -123,6 +123,57 @@ class Classify(unittest.TestCase):
         self.assertEqual(self.times(mono)["Speech"], self.times(stereo)["Speech"])
         self.assertAlmostEqual(mono["sounds"][0]["score"], stereo["sounds"][0]["score"], delta=0.05)
 
+    def film(self, name, seconds, *sound):
+        """A video with a picture for so many seconds and the sound that is given to FFmpeg."""
+        codecs = ("-c:v", "libvpx", "-c:a", "libopus") if name.endswith("webm") else ("-c:v", "libx264", "-c:a", "aac")
+        ffmpeg("-f", "lavfi", "-i", f"color=s=64x64:r=5:d={seconds}", *sound, "-map", "0:v", *codecs, self.path(name))
+        return self.path(name)
+
+    def test_times_count_from_the_start_of_a_video(self):
+        words = self.wav("words.wav", self.speech[RATE:5 * RATE])
+        for kind in ("mp4", "webm"):
+            with self.subTest(kind=kind):
+                late = self.film(f"late.{kind}", 16, "-itsoffset", "10", "-i", words, "-map", "1:a")
+                self.assertHeard(self.ask(late), "Speech", (10, 14))
+
+    def test_a_gap_in_the_sound_of_a_video_keeps_later_times_right(self):
+        for kind in ("mp4", "webm"):
+            with self.subTest(kind=kind):
+                # the sound from 4 to 14 seconds is left out of the file, and nothing is put in its place
+                gap = self.film(f"gap.{kind}", 20, "-i", self.wav("gap.wav", np.concatenate([self.speech[RATE:5 * RATE], quiet(10),
+                                self.speech[RATE:5 * RATE]])), "-map", "1:a", "-af", "aselect=not(between(t\\,4\\,14))")
+                self.assertHeard(self.ask(gap), "Speech", (0, 4), (14, 18))
+
+    def test_sound_that_is_shorter_than_the_picture(self):
+        words = self.wav("words.wav", self.speech[RATE:5 * RATE])
+        report = self.ask(self.film("shorter.mp4", 9, "-i", words, "-map", "1:a"))
+        self.assertHeard(report, "Speech", (0, 4))
+
+    def test_the_first_of_two_sound_tracks_counts(self):
+        words = self.wav("words.wav", self.speech[RATE:5 * RATE])
+        tracks = self.film("tracks.mp4", 5, "-i", words, "-i", self.wav("song.wav", self.music[:4 * RATE]), "-map", "1:a", "-map", "2:a")
+        names = set(self.times(self.ask(tracks)))
+        self.assertTrue("Speech" in names and "Music" not in names, names)
+
+    def test_channels_that_cancel_each_other_out(self):
+        report = self.ask(self.wav("opposite.wav", np.stack([self.speech, -self.speech], 1)))
+        self.assertHeard(report, "Speech", (0, 11))
+        self.assertFalse(report["silent"])
+
+    def test_the_level_of_mono_and_normal_stereo_stays(self):
+        first, second = self.speech[:6 * RATE], self.music[:6 * RATE]
+        for name, sound in (("mono.wav", first), ("stereo.wav", np.stack([first, second], 1))):
+            path = self.wav(name, sound)
+            pieces = [piece for _, piece in recording.Recording(path).pieces()]
+            np.testing.assert_allclose(np.concatenate([pieces[0], pieces[1][-2 * RATE:]]), samples(path), atol=1e-4)
+
+    def test_silent_agrees_with_the_list(self):
+        noise = self.wav("noise.wav", np.random.default_rng(0).normal(0, 0.003, 8 * RATE))
+        report = self.ask(noise, lowest_score=0.1)
+        self.assertEqual((bool(report["sounds"]), report["silent"]), (True, False))
+        report = self.ask(noise, lowest_score=0.1, only="Siren")           # something was heard, only not this
+        self.assertEqual((report["sounds"], report["silent"]), ([], False))
+
     def test_the_same_recording_gives_the_same_answer(self):
         self.assertEqual(self.ask(SPEECH, lowest_score=0.1), self.ask(SPEECH, lowest_score=0.1))
 
