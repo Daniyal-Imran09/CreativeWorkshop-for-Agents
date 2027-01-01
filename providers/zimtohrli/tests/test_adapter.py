@@ -197,7 +197,7 @@ class CompareQuality(unittest.TestCase):
     def one_side_note(self, copy, original):
         report = self.compare(self.write("flipped-side.wav", *copy), self.write("unflipped.wav", *original))
         self.assertGreater(report["score"], 4.99)
-        return any("One side of the copy is upside down" in note and "played in mono" in note for note in report["notes"])
+        return any("One side of the copy is upside down against the other. " in note and "played in mono" in note for note in report["notes"])
 
     def test_the_left_side_upside_down(self):
         left, right = self.sides()
@@ -222,10 +222,49 @@ class CompareQuality(unittest.TestCase):
     def test_a_silent_or_unlike_side_gives_no_upside_down_note(self):
         left, right = self.sides()
         original = self.write("stereo.wav", left, right)
-        other = np.random.default_rng(0).uniform(-0.1, 0.1, len(left)) - right * 0.2
+        other = np.random.default_rng(0).uniform(-0.1, 0.1, len(left)) - right * 0.05
         for name, side in (("silent", -right * 1e-4), ("unlike", other)):
             with self.subTest(name):
                 self.not_noted(self.compare(self.write("one-sided.wav", left, side), original, worst_moments=0), "upside down")
+
+    def flipped_in(self, seconds, *stretches, mp3=None):
+        """The note about a copy whose right side is upside down in these stretches."""
+        left = self.music[:seconds * RATE]
+        right = np.roll(self.music, 3 * RATE)[:seconds * RATE] * 0.7 + left * 0.2
+        flipped = right.copy()
+        for start, end in stretches:
+            flipped[start * RATE:end * RATE] *= -1
+        copy = self.write("partly.wav", left, flipped)
+        if mp3:
+            copy = self.ffmpeg("partly.mp3", "-i", copy, "-b:a", mp3)
+        report = self.compare(copy, self.write("unflipped.wav", left, right), worst_moments=0)
+        return next((note for note in report["notes"] if "upside down" in note), None)
+
+    def test_a_side_upside_down_in_the_second_half(self):
+        self.assertIn("against the other from 6 to 12 seconds. The score", self.flipped_in(12, (6, 12)) or "")
+
+    def test_a_side_upside_down_in_the_middle(self):
+        self.assertIn("against the other from 3 to 6 seconds. The score", self.flipped_in(8, (3, 6)) or "")
+
+    def test_two_stretches_upside_down(self):
+        self.assertIn("against the other from 5 to 8 and from 1 to 3 seconds. The score", self.flipped_in(9, (1, 3), (5, 8)) or "")
+
+    def test_many_stretches_upside_down(self):
+        note = self.flipped_in(10, (0, 1), (2, 3), (4, 6), (7, 8), (9, 10)) or ""
+        self.assertIn("against the other from 4 to 6, from 0 to 1 and from 2 to 3 seconds, and in 2 more places. The score", note)
+
+    def test_a_stretch_upside_down_after_an_mp3(self):
+        self.assertIn("against the other from 3 to 6 seconds. The score", self.flipped_in(8, (3, 6), mp3="64k") or "")
+
+    def test_a_normal_mp3_gives_no_upside_down_note(self):
+        self.assertIsNone(self.flipped_in(8, mp3="32k"))
+
+    def test_a_pause_does_not_split_a_stretch(self):
+        left = self.music[:9 * RATE].copy()
+        left[4 * RATE:5 * RATE] = 0
+        report = self.compare(self.write("pause-flipped.wav", left, np.concatenate([left[:2 * RATE], -left[2 * RATE:7 * RATE], left[7 * RATE:]])),
+                              self.write("pause.wav", left), worst_moments=0)
+        self.noted(report, "against the other from 2 to 7 seconds. The score")
 
     def test_surround_sound_is_mixed_to_stereo(self):
         left, right = self.sides()

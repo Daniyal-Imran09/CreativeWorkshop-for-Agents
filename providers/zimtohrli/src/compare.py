@@ -192,14 +192,40 @@ def _products(original, copy):
 
 
 def _one_side_flipped(products, copy_spread, samples):
-    """Whether one side of the copy is upside down and the other is not."""
+    """Whether one side of the copy is upside down and the other is not, or nothing if that cannot be told."""
     both, energy, copy_energy = products.T
     if min(energy.min(), copy_energy.min()) <= samples * SILENT ** 2:
-        return False
+        return None
     signs = both / np.sqrt(energy * copy_energy)
+    if np.abs(signs).min() < CLEAR:
+        return None
     left, right, width = copy_spread
     in_step = ((left + right) / 2 - width) / math.sqrt(left * right)        # near 1 when mono playback loses nothing
-    return bool(signs.min() <= -CLEAR and signs.max() >= CLEAR and in_step < CLEAR)
+    return bool(signs.min() < 0 < signs.max() and in_step < CLEAR)
+
+
+def _flipped_note(seconds):
+    """What to say about (start, whether one side is upside down) for every second, or nothing."""
+    flipped = [start for start, answer in seconds if answer]
+    if not flipped:
+        return None
+    where = ""
+    if len(flipped) <= 0.9 * sum(answer is not None for _, answer in seconds):
+        ranges, ended = [], True
+        for start, answer in seconds:
+            if answer and not ended and start - ranges[-1][1] < 2.5:    # a pause of up to 2 seconds does not end a stretch
+                ranges[-1][1] = start + 1
+            elif answer:
+                ranges.append([start, start + 1])
+            if answer is not None:
+                ended = not answer
+        ranges.sort(key=lambda stretch: (stretch[0] - stretch[1], stretch[0]))
+        named = [f"from {round(start, 1):g} to {round(end, 1):g}" for start, end in ranges[:3]]
+        where = " " + " and ".join([", ".join(named[:-1]), named[-1]] if named[1:] else named) + " seconds"
+        if (more := len(ranges) - 3) > 0:
+            where += f", and in {more} more place{'s' if more > 1 else ''}"
+    return (f"One side of the copy is upside down against the other{where}. The score does not count that, but the sound can "
+            "partly or fully disappear when it is played in mono, such as on a phone.")
 
 
 def _notes(original, copy, shifts, drift, loose, flipped, missing, extra, loudness, spread, heard):
@@ -219,8 +245,7 @@ def _notes(original, copy, shifts, drift, loose, flipped, missing, extra, loudne
         if width > 0.001 * (left + right) and copy_width * (left + right) < 0.01 * width * (copy_left + copy_right):
             notes.append("The original is in stereo, but the copy has the same sound on both sides.")
     if flipped:
-        notes.append("One side of the copy is upside down against the other. The score does not count that, but the sound can "
-                     "partly or fully disappear when it is played in mono, such as on a phone.")
+        notes.append(flipped)
     if loudness is not None and abs(loudness) >= 1:
         notes.append(f"The copy is {abs(loudness):.1f} dB {'louder' if loudness > 0 else 'quieter'}. "
                      + ("The score hardly counts that." if abs(loudness) <= 6 else "A change of volume this big lowers the score by itself."))
@@ -252,7 +277,7 @@ def compare(copy_path, original_path, settings, out_dir):
     if len(starts) > 1 and end - starts[-1] < RATE:         # too short for the scorer, so the part before it gets longer
         starts.pop()
     scorer, parts, worst, exact = Scorer(), [], [], []
-    spread, products = np.zeros((2, 3)), np.zeros((2, 3))
+    spread, products, seconds_flipped = np.zeros((2, 3)), np.zeros((2, 3)), []
     with closing(Stream(original, RATE)) as first, closing(Stream(copy, RATE)) as second:
         for start, stop in zip(starts, [*starts[1:], end]):
             shift = round(shifts[min(start // (PART * RATE), len(shifts) - 1)] * RATE)
@@ -261,6 +286,9 @@ def compare(copy_path, original_path, settings, out_dir):
             score = scorer.lower_side(a, b)
             spread += [_spread(a), _spread(b)]
             products += _products(a, b)
+            for at in range(0, len(a) - RATE + 1, RATE):
+                one, other = a[at:at + RATE], b[at:at + RATE]
+                seconds_flipped.append(((start + at) / RATE, _one_side_flipped(_products(one, other), _spread(other), RATE)))
             parts.append({"start": round(start / RATE, 2), "end": round(stop / RATE, 2),
                           "score": 5.0 if score is None else round(score, 2), "silent": score is None})
             if score is not None:
@@ -276,7 +304,6 @@ def compare(copy_path, original_path, settings, out_dir):
     both, *energies = products.T
     # Lining up hears nothing above 4 kHz, so what it finds loose has to be loose in the full sound as well.
     loose = loose and np.abs(both).sum() < LOOSE * math.sqrt(energies[0].sum() * energies[1].sum())
-    flipped = _one_side_flipped(products, spread[1], end - begin)
     missing = max(0, -shifts[0]) + max(0, length - (copy_length - shifts[-1]))
     extra = max(0, shifts[0]) + max(0, copy_length - shifts[-1] - length)
     report = {
@@ -289,7 +316,7 @@ def compare(copy_path, original_path, settings, out_dir):
         "seconds_compared": round((end - begin) / RATE, 2),
         "seconds_missing": round(missing, 2),
         "seconds_extra": round(extra, 2),
-        "notes": _notes(original, copy, exact, drift, loose, flipped, missing, extra, loudness, spread, heard)}
+        "notes": _notes(original, copy, exact, drift, loose, _flipped_note(seconds_flipped), missing, extra, loudness, spread, heard)}
     out = os.path.join(out_dir, "comparison.json")
     with open(out, "w", encoding="utf-8") as file:
         json.dump(report, file, indent=2)
