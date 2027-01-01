@@ -19,6 +19,8 @@ CLOSING = "\"'”’»)]」』"     # may follow the stop that ends a sentence
 SHORT_FORMS = {"mr", "mrs", "ms", "dr", "prof", "st", "sr", "sra", "vs"}   # their dot ends no sentence
 LONG_PAUSE = 2.0       # seconds of silence that end a sentence even without a stop, and start a paragraph
 LONGEST = 30.0         # seconds after which speech without any stop is cut at a word
+GAP = 0.1              # seconds without sound in a file that are filled with silence
+LONGEST_GAP = 3600     # a longer jump is a damaged clock, not a pause; filling it could take all the memory
 SAMPLES = 5            # half-minute parts heard to name the language of a long recording
 _MODEL = None
 
@@ -41,18 +43,72 @@ def _model():
     return _MODEL
 
 
-def decode(path):
-    """The recording as the model hears it: one channel, 16,000 samples a second."""
+def _filled(frames, start):
+    """The frames, with silence where the file has none, so that times count from the start of the file."""
     import av
-    from faster_whisper.audio import decode_audio
+    now = 0.0
+    for frame in frames:
+        gap = 0 if frame.time is None or start is None else frame.time - start - now
+        if abs(gap) > LONGEST_GAP:          # follow the clock, there and back
+            start += gap
+        elif gap > GAP:
+            missing = round(gap * frame.sample_rate)
+            now += missing / frame.sample_rate
+            while missing:                  # a second at a time
+                silence = av.AudioFrame(frame.format.name, frame.layout.name, min(missing, frame.sample_rate))
+                silence.sample_rate = frame.sample_rate
+                for plane in silence.planes:
+                    plane.update((b"\x80" if frame.format.name.startswith("u8") else b"\0") * plane.buffer_size)
+                missing -= silence.samples
+                yield silence
+        now += frame.samples / frame.sample_rate
+        yield frame
+
+
+def _audible(frames):
+    """The frames, with the louder channel on both sides where left and right would cancel each other out."""
+    import av
+    import numpy as np
+    for frame in frames:
+        if frame.layout.nb_channels == 2 and not frame.format.name.startswith("s64"):      # PyAV has no arrays for s64
+            sound = frame.to_ndarray()
+            sides = sound if frame.format.is_planar else sound.reshape(-1, 2).T
+            level = sides.astype(np.float32) - (128 if sides.dtype == np.uint8 else 0)
+            energy = np.square(level).sum(axis=1)
+            if np.square(level.mean(axis=0)).sum() < 0.01 * energy.max():
+                both = np.stack([sides[energy.argmax()]] * 2)
+                louder = av.AudioFrame.from_ndarray(both if frame.format.is_planar else both.T.reshape(1, -1),
+                                                    format=frame.format.name, layout=frame.layout.name)
+                louder.sample_rate = frame.sample_rate
+                frame = louder
+        yield frame
+
+
+def decode(path):
+    """The recording as the model hears it: one channel, 16,000 samples a second.
+    These are the steps of decode_audio in faster-whisper, with _filled and _audible in between."""
+    import gc
+    import io
+
+    import av
+    import numpy as np
+    from faster_whisper.audio import _group_frames, _ignore_invalid_frames, _resample_frames
+    raw = io.BytesIO()
     try:
         with av.open(path, metadata_errors="ignore") as container:
             if not container.streams.audio:
                 raise ProviderError("input.no-sound", "this file has no sound in it", "use a recording that has sound")
-        sound = decode_audio(path, sampling_rate=RATE)
+            start = None if container.start_time is None else container.start_time / av.time_base
+            frames = _filled(_ignore_invalid_frames(container.decode(audio=0)), start)
+            resampler = av.AudioResampler(format="s16", layout="mono", rate=RATE)
+            for frame in _resample_frames(_audible(_group_frames(frames, 500000)), resampler):
+                raw.write(frame.to_ndarray())
     except av.error.FFmpegError as exc:
         raise ProviderError("input.unreadable", f"this file cannot be read as a recording ({exc.strerror})",
                             "check that it plays, or convert it with audio.format.convert") from exc
+    del resampler
+    gc.collect()            # or the resampler keeps its memory
+    sound = np.frombuffer(raw.getbuffer(), dtype=np.int16).astype(np.float32) / 32768.0
     if not len(sound):      # damaged files can open and then hold nothing; that must not pass for silence
         raise ProviderError("input.unreadable", "no sound could be read from this file",
                             "check that it plays, or convert it with audio.format.convert")
