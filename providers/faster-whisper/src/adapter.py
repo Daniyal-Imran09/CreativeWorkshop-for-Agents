@@ -66,21 +66,34 @@ def _filled(frames, start):
 
 
 def _audible(frames):
-    """The frames, with the louder channel on both sides where left and right would cancel each other out."""
+    """The frames, without the parts where left and right cancel each other out in the mix.
+
+    Every 20 ms is judged by itself. Where (left + right) / 2 has less than 1% of the energy of the louder channel,
+    both sides become (left - right) / 2, which holds the sound that the mix would lose. All other samples stay as they are.
+    """
     import av
     import numpy as np
     for frame in frames:
         if frame.layout.nb_channels == 2 and not frame.format.name.startswith("s64"):      # PyAV has no arrays for s64
             sound = frame.to_ndarray()
-            sides = sound if frame.format.is_planar else sound.reshape(-1, 2).T
-            level = sides.astype(np.float32) - (128 if sides.dtype == np.uint8 else 0)
-            energy = np.square(level).sum(axis=1)
-            if np.square(level.mean(axis=0)).sum() < 0.01 * energy.max():
-                both = np.stack([sides[energy.argmax()]] * 2)
-                louder = av.AudioFrame.from_ndarray(both if frame.format.is_planar else both.T.reshape(1, -1),
-                                                    format=frame.format.name, layout=frame.layout.name)
-                louder.sample_rate = frame.sample_rate
-                frame = louder
+            sides = sound if frame.format.is_planar else sound.reshape(-1, 2).T            # a view: changes reach sound
+            middle = 128 if sides.dtype == np.uint8 else 0
+            level = sides.astype(np.float32) - middle
+            part = max(1, frame.sample_rate // 50)
+            starts = np.arange(0, frame.samples, part)
+            mix = np.add.reduceat(np.square((level[0] + level[1]) / 2), starts)
+            cancelled = mix < 0.01 * np.add.reduceat(np.square(level), starts, axis=1).max(axis=0)
+            if cancelled.any():
+                where = np.repeat(cancelled, part)[:frame.samples]
+                if sides.dtype.kind == "f":
+                    left, right = sides[:, where]
+                    sides[:, where] = (left - right) / 2
+                else:                       # the difference of two 32-bit numbers needs more than 32 bits
+                    left, right = sides[:, where].astype(np.int64)
+                    sides[:, where] = (left - right) // 2 + middle
+                changed = av.AudioFrame.from_ndarray(sound, format=frame.format.name, layout=frame.layout.name)
+                changed.sample_rate = frame.sample_rate
+                frame = changed
         yield frame
 
 

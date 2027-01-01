@@ -329,6 +329,65 @@ class Decode(unittest.TestCase):
                 self.assertEqual(len(found), len(expected))
                 self.assertAlmostEqual(found[0][0], expected[0][0], delta=0.1)
 
+    def flipped(self, sound, *parts):
+        """Stereo with the right channel upside down in these parts, given in seconds."""
+        right = sound.copy()
+        for start, end in parts:
+            right[round(start * 16000):round(end * 16000)] *= -1
+        return np.stack([sound, right], axis=1)
+
+    def test_only_a_part_with_opposite_channels(self):
+        twice = np.concatenate([self.voice, self.voice])
+        normal = self.usual(encode(self.file("twice.wav"), self.flipped(twice), rate=16000), sampling_rate=16000)
+        for name, codec, rate in (("part.wav", "pcm_s16le", 16000), ("part24.wav", "pcm_s24le", 16000),
+                                  ("part8.wav", "pcm_u8", 16000), ("part.m4a", None, 48000), ("part.mp3", None, 48000)):
+            with self.subTest(file=name):
+                path = encode(self.file(name), self.flipped(twice, (3, 6)), rate=rate, codec=codec, picture=False)
+                sound, expected = adapter.decode(path), adapter.find_speech(normal)
+                found = adapter.find_speech(sound)
+                self.assertEqual(len(found), len(expected), found)
+                np.testing.assert_allclose(found, expected, atol=0.1)
+                if name in ("part.wav", "part24.wav"):          # the others lose a little by themselves
+                    np.testing.assert_array_equal(sound, normal)
+
+    def test_normal_then_opposite_then_normal(self):
+        sound = np.concatenate([self.voice] * 3)
+        normal, mixed = (encode(self.file(name), self.flipped(sound, *parts), codec="pcm_s16le")
+                         for name, parts in (("normal.wav", ()), ("middle.wav", [(3, 6)])))
+        np.testing.assert_array_equal(adapter.decode(mixed), self.usual(normal, sampling_rate=16000))
+
+    def test_channels_that_turn_over_in_the_middle_of_speech(self):
+        twice, turn = np.concatenate([self.voice, self.voice]), 1.0073
+        normal, mixed = (encode(self.file(name), self.flipped(twice, *parts), rate=16000)
+                         for name, parts in (("whole.wav", ()), ("turn.wav", [(turn, 6)])))
+        normal, sound = self.usual(normal, sampling_rate=16000), adapter.decode(mixed)
+        different = np.flatnonzero(sound != normal) / 16000
+        self.assertTrue(len(different) and turn - 0.02 <= different[0] and different[-1] <= turn + 0.02, different)
+        self.assertLessEqual(np.abs(np.diff(sound)).max(), np.abs(np.diff(normal)).max())        # no click
+        np.testing.assert_allclose(adapter.find_speech(sound), adapter.find_speech(normal), atol=0.1)
+
+    def test_every_sample_format_keeps_its_range(self):
+        import av
+        for name, low, high in (("u8", 0, 255), ("s16", -2 ** 15, 2 ** 15 - 1), ("s32", -2 ** 31, 2 ** 31 - 1), ("flt", -1, 1)):
+            for planar in ("", "p"):
+                with self.subTest(format=name + planar):
+                    kind = {"u8": np.uint8, "s16": np.int16, "s32": np.int32, "flt": np.float32}[name]
+                    sides = np.array([[high, low] * 160, [low, high] * 160], dtype=kind)        # as loud as it can be
+                    frame = av.AudioFrame.from_ndarray(sides if planar else sides.T.reshape(1, -1).copy(), format=name + planar,
+                                                       layout="stereo")
+                    frame.sample_rate = 16000
+                    (made,) = adapter._audible([frame])
+                    self.assertEqual((made.format.name, made.sample_rate), (name + planar, 16000))
+                    result = made.to_ndarray() if planar else made.to_ndarray().reshape(-1, 2).T
+                    np.testing.assert_array_equal(result, np.stack([sides[0]] * 2))
+
+    def test_wide_stereo_gives_the_samples_of_decode_audio(self):
+        other = self.usual(SPEECH, sampling_rate=16000)[4 * 16000:7 * 16000]
+        for name, right in (("voices", other), ("delayed", np.roll(self.voice, 12)), ("one side", np.zeros_like(self.voice))):
+            with self.subTest(stereo=name):
+                path = encode(self.file(f"{name}.wav"), np.stack([self.voice, right], axis=1))
+                np.testing.assert_array_equal(adapter.decode(path), self.usual(path, sampling_rate=16000))
+
     def test_a_normal_recording_gives_the_samples_of_decode_audio(self):
         other = np.roll(self.voice, 400) * 0.6
         for kind in ("wav", "mp3", "m4a", "ogg", "flac"):
