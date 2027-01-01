@@ -188,6 +188,23 @@ class Classify(unittest.TestCase):
             self.assertEqual(problem.get("code"), "audio.unknown-sound")
             self.assertIn(closest, problem["fix"])
 
+    def test_score_at_threshold_is_counted_in_the_stretch(self):
+        from unittest.mock import patch
+
+        path = self.wav("boundary.wav", np.sin(2 * np.pi * 440 * np.arange(3 * RATE) / RATE))
+        scores = np.zeros(len(classify.names()), dtype=np.float32)
+        scores[classify.names().index("Speech")] = 0.7
+        with patch.object(classify.Listener(len(scores)), "scores", return_value=scores):
+            for limit, found in ((0.699, 1), (0.7, 1), (0.701, 0)):
+                result = classify.classify(path, {"lowest_score": limit}, self.folder.name)
+                self.assertEqual(result["props"]["found"], found)
+                with open(result["path"], encoding="utf-8") as report:
+                    sounds = json.load(report)["sounds"]
+                if found:
+                    self.assertEqual(sounds[0]["stretches"], [{"start": 0, "end": 3, "score": 0.7}])
+                else:
+                    self.assertEqual(sounds, [])
+
     def test_pieces_in_a_row_become_one_stretch(self):
         def joined(*scores, starts=(0, 2, 4, 6, 7), total=11):
             return [(part["start"], part["end"], part["score"]) for part in classify.stretches(starts, scores, 0.3, total)]

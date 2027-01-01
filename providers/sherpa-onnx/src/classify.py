@@ -120,7 +120,9 @@ def stretches(starts, scores, lowest, total):
 
 def classify(path, settings, out_dir):
     all_names = names()
-    lowest, most = float(settings.get("lowest_score", 0.3)), int(settings.get("most_sounds", 20))
+    # Use the score precision for both the array filter and the individual stretches.
+    lowest = float(np.float32(settings.get("lowest_score", 0.3)))
+    most = int(settings.get("most_sounds", 20))
     wanted = look_for(settings.get("only") or "", all_names)
     silence = all_names.index(SILENCE)
     recording, starts, kept, silent = Recording(path), [], {}, True
