@@ -18,6 +18,8 @@ SHIFT = 1                       # seconds that the copy can be earlier or later
 SILENT = 1e-4                   # -80 dB
 STEPS = 100                     # loudness values a second for recognising another speed
 SAME = 0.3                      # how well the waves match: processed copies reach 0.37 and more, other recordings at most 0.23
+LOOSE = 0.6                     # below this, the two may not belong together
+CLEAR = 0.5                     # from here on, a side is surely the right way up or upside down
 OTHER_SPEED = 0.0005            # from here on, a copy that gets out of step is refused
 SAME_LOUDNESS = 0.8             # how well the ups and downs match: other parts of the same song reach 0.66
 
@@ -147,7 +149,7 @@ def line_up(original, copy):
             raise Refusal("audio.different-recordings", "these do not seem to be the same recording, or one starts more than "
                           f"{SHIFT} second later than the other", "choose the original of this copy, or cut both to the same start")
     start = next((shift for shift in shifts if shift is not None), 0)       # a silent beginning has the shift of what follows
-    return [(start if shift is None else shift) / LOW for shift in shifts], lengths, drift, fit < 0.6 and not drift
+    return [(start if shift is None else shift) / LOW for shift in shifts], lengths, drift, fit < LOOSE and not drift
 
 
 def _exact(original, copy, margin):
@@ -183,7 +185,24 @@ def _spread(sound):
     return np.array([np.square(left).sum(), np.square(right).sum(), np.square(left - right).sum() / 2])
 
 
-def _notes(original, copy, shifts, drift, loose, missing, extra, loudness, spread, heard):
+def _products(original, copy):
+    """For left and right: the sound of both multiplied, and the energy of each, to tell how well they match and with which sign."""
+    return np.array([[np.dot(a, b), np.dot(a, a), np.dot(b, b)] for side in (0, -1)
+                     for a, b in [(original[:, side].astype(np.float64), copy[:, side].astype(np.float64))]])
+
+
+def _one_side_flipped(products, copy_spread, samples):
+    """Whether one side of the copy is upside down and the other is not."""
+    both, energy, copy_energy = products.T
+    if min(energy.min(), copy_energy.min()) <= samples * SILENT ** 2:
+        return False
+    signs = both / np.sqrt(energy * copy_energy)
+    left, right, width = copy_spread
+    in_step = ((left + right) / 2 - width) / math.sqrt(left * right)        # near 1 when mono playback loses nothing
+    return bool(signs.min() <= -CLEAR and signs.max() >= CLEAR and in_step < CLEAR)
+
+
+def _notes(original, copy, shifts, drift, loose, flipped, missing, extra, loudness, spread, heard):
     notes = ["The score is a computer's guide to what people hear, not a listening test."]
     if not heard:
         notes.append("Both recordings are silent in the part that was compared.")
@@ -199,8 +218,12 @@ def _notes(original, copy, shifts, drift, loose, missing, extra, loudness, sprea
                 notes.append(f"The {side} side of the copy is silent.")
         if width > 0.001 * (left + right) and copy_width * (left + right) < 0.01 * width * (copy_left + copy_right):
             notes.append("The original is in stereo, but the copy has the same sound on both sides.")
+    if flipped:
+        notes.append("One side of the copy is upside down against the other. The score does not count that, but the sound can "
+                     "partly or fully disappear when it is played in mono, such as on a phone.")
     if loudness is not None and abs(loudness) >= 1:
-        notes.append(f"The copy is {abs(loudness):.1f} dB {'louder' if loudness > 0 else 'quieter'}. The score hardly counts that.")
+        notes.append(f"The copy is {abs(loudness):.1f} dB {'louder' if loudness > 0 else 'quieter'}. "
+                     + ("The score hardly counts that." if abs(loudness) <= 6 else "A change of volume this big lowers the score by itself."))
     if drift or max(shifts) - min(shifts) > 0.005:
         notes.append(f"The copy does not stay in step with the original: "
                      + (f"it gets {abs(drift) * 60000:.0f} thousandths of a second {'later' if drift > 0 else 'earlier'} every minute. " if drift
@@ -229,7 +252,7 @@ def compare(copy_path, original_path, settings, out_dir):
     if len(starts) > 1 and end - starts[-1] < RATE:         # too short for the scorer, so the part before it gets longer
         starts.pop()
     scorer, parts, worst, exact = Scorer(), [], [], []
-    spread = np.zeros((2, 3))
+    spread, products = np.zeros((2, 3)), np.zeros((2, 3))
     with closing(Stream(original, RATE)) as first, closing(Stream(copy, RATE)) as second:
         for start, stop in zip(starts, [*starts[1:], end]):
             shift = round(shifts[min(start // (PART * RATE), len(shifts) - 1)] * RATE)
@@ -237,6 +260,7 @@ def compare(copy_path, original_path, settings, out_dir):
             b, fine = _exact(a, second.part(start + shift - margin, stop + shift + margin), margin)
             score = scorer.lower_side(a, b)
             spread += [_spread(a), _spread(b)]
+            products += _products(a, b)
             parts.append({"start": round(start / RATE, 2), "end": round(stop / RATE, 2),
                           "score": 5.0 if score is None else round(score, 2), "silent": score is None})
             if score is not None:
@@ -249,6 +273,10 @@ def compare(copy_path, original_path, settings, out_dir):
     energy, copy_energy = spread[:, :2].sum(1)
     audible = [value / (2 * (end - begin)) > SILENT ** 2 / 100 for value in (energy, copy_energy)]
     loudness = round(10 * math.log10(copy_energy / energy), 1) + 0.0 if all(audible) else None
+    both, *energies = products.T
+    # Lining up hears nothing above 4 kHz, so what it finds loose has to be loose in the full sound as well.
+    loose = loose and np.abs(both).sum() < LOOSE * math.sqrt(energies[0].sum() * energies[1].sum())
+    flipped = _one_side_flipped(products, spread[1], end - begin)
     missing = max(0, -shifts[0]) + max(0, length - (copy_length - shifts[-1]))
     extra = max(0, shifts[0]) + max(0, copy_length - shifts[-1] - length)
     report = {
@@ -261,7 +289,7 @@ def compare(copy_path, original_path, settings, out_dir):
         "seconds_compared": round((end - begin) / RATE, 2),
         "seconds_missing": round(missing, 2),
         "seconds_extra": round(extra, 2),
-        "notes": _notes(original, copy, exact, drift, loose, missing, extra, loudness, spread, heard)}
+        "notes": _notes(original, copy, exact, drift, loose, flipped, missing, extra, loudness, spread, heard)}
     out = os.path.join(out_dir, "comparison.json")
     with open(out, "w", encoding="utf-8") as file:
         json.dump(report, file, indent=2)

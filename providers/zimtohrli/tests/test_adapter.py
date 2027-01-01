@@ -194,6 +194,39 @@ class CompareQuality(unittest.TestCase):
         report = self.compare(self.write("mono.wav", left), self.write("nearly.wav", left, left * 0.999))
         self.not_noted(report, "same sound on both sides")
 
+    def one_side_note(self, copy, original):
+        report = self.compare(self.write("flipped-side.wav", *copy), self.write("unflipped.wav", *original))
+        self.assertGreater(report["score"], 4.99)
+        return any("One side of the copy is upside down" in note and "played in mono" in note for note in report["notes"])
+
+    def test_the_left_side_upside_down(self):
+        left, right = self.sides()
+        self.assertTrue(self.one_side_note((-left, right), (left, right)))
+
+    def test_the_right_side_upside_down(self):
+        left, right = self.sides()
+        self.assertTrue(self.one_side_note((left, -right), (left, right)))
+
+    def test_one_side_upside_down_from_a_mono_original(self):
+        left, _ = self.sides()
+        self.assertTrue(self.one_side_note((left, -left), (left,)))
+
+    def test_both_sides_upside_down_give_no_note(self):
+        left, right = self.sides()
+        self.assertFalse(self.one_side_note((-left, -right), (left, right)))
+
+    def test_a_copy_that_puts_a_side_right_gives_no_note(self):
+        left, _ = self.sides()
+        self.assertFalse(self.one_side_note((left, left), (left, -left)))
+
+    def test_a_silent_or_unlike_side_gives_no_upside_down_note(self):
+        left, right = self.sides()
+        original = self.write("stereo.wav", left, right)
+        other = np.random.default_rng(0).uniform(-0.1, 0.1, len(left)) - right * 0.2
+        for name, side in (("silent", -right * 1e-4), ("unlike", other)):
+            with self.subTest(name):
+                self.not_noted(self.compare(self.write("one-sided.wav", left, side), original, worst_moments=0), "upside down")
+
     def test_surround_sound_is_mixed_to_stereo(self):
         left, right = self.sides()
         silent = left * 0
@@ -276,6 +309,21 @@ class CompareQuality(unittest.TestCase):
         self.assertEqual(report["loudness_difference_db"], -6)
         self.noted(report, "6.0 dB quieter")
 
+    def test_a_small_change_of_volume_hardly_counts(self):
+        report = self.compare(self.write("minus3.wav", self.music[:3 * RATE] * 10 ** (-3 / 20)), self.write("long.wav", self.music[:3 * RATE]))
+        self.assertGreater(report["score"], 4.9)
+        self.noted(report, "3.0 dB quieter. The score hardly counts that.")
+
+    def test_a_big_change_of_volume_lowers_the_score(self):
+        song, scores = self.write("long.wav", self.music[:3 * RATE]), [4.9]
+        for change in (12, 30):
+            with self.subTest(change):
+                report = self.compare(self.write("minus.wav", self.music[:3 * RATE] * 10 ** (-change / 20)), song)
+                self.assertLess(report["score"], scores[-1])
+                scores.append(report["score"])
+                self.noted(report, "dB quieter. A change of volume this big lowers the score by itself.")
+                self.not_noted(report, "hardly")
+
     # sound that starts late or has a gap
 
     def test_late_sound_in_a_film_keeps_its_time(self):
@@ -301,6 +349,17 @@ class CompareQuality(unittest.TestCase):
     def test_different_recordings_are_refused(self):
         self.refused(self.write("one.wav", self.speech[:6 * RATE]), self.write("two.wav", self.music[:6 * RATE]),
                      "audio.different-recordings", "do not seem to be the same recording")
+
+    def test_high_sounds_are_not_called_loose(self):
+        tone = self.write("high.wav", 0.3 * np.sin(2 * np.pi * 15000 * np.arange(3 * RATE) / RATE))
+        for name, copy in (("itself", tone), ("its MP3", self.ffmpeg("high.mp3", "-i", tone, "-b:a", "128k"))):
+            with self.subTest(name):
+                self.not_noted(self.compare(copy, tone), "only loosely")
+
+    def test_a_telephone_like_copy_is_called_loose(self):
+        song = self.write("long.wav", self.music[:3 * RATE])
+        phone = self.ffmpeg("phone.wav", "-i", song, "-af", "highpass=400,highpass=400,lowpass=3000,lowpass=3000", "-ar", "8000")
+        self.noted(self.compare(phone, song), "only loosely")
 
     def at_speed(self, ratio, seconds=10):
         sound = self.speech[:seconds * RATE]
