@@ -96,6 +96,19 @@ class Interpolate(unittest.TestCase):
             os.replace(result["path"], kept)
             return {**result, "path": kept}
 
+    def test_integer_rates_and_broadcast_rates_are_distinct(self):
+        for fps in range(1, 7):
+            self.assertEqual(smooth.exact(float(fps)), fps)
+        for fps, frames in ((23.976, 24000), (29.97, 30000), (59.94, 60000)):
+            self.assertEqual(smooth.exact(fps), Fraction(frames, 1001))
+        source = self.film("slow.mp4", [picture(n) for n in range(6)], rate=3)
+        for fps in (5, 6):
+            result = self.ask(source, fps=fps)
+            self.assertEqual(smooth.Clip(result["path"]).named_rate, fps)
+            self.assertEqual(len(read(result["path"])), 2 * fps)
+            self.assertEqual(result["props"]["duration"], 2)
+            self.assertEqual(sound(result["path"]), sound(source))
+
     def test_twice_the_pictures_same_length_and_sound(self):
         source = self.film("ball.mp4", [picture(n) for n in range(8)])
         result = self.ask(source)

@@ -51,6 +51,8 @@ def _check_mp4_length(path):
 
 def exact(rate):
     """59.94 stands for 60000/1001; other rates mean what they say."""
+    if rate == int(rate):
+        return Fraction(int(rate))
     near = Fraction(round(rate * 1.001) * 1000, 1001)
     return near if near and abs(rate - near) < 0.005 else Fraction(rate).limit_denominator(1000)
 
