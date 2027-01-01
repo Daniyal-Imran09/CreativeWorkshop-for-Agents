@@ -213,7 +213,7 @@ def smooth(path, settings, out_dir):
         raise Refusal("video.too-large", f"this picture is {width}x{height}, and drawing is limited to about 1920x1080",
                       "make the video smaller first")
     if 1 <= clip.named_rate <= FASTEST and clip.claimed:      # turn hours of film away before reading all of it
-        fps = target_rate(asked, clip.named_rate) if asked > clip.named_rate or not asked else clip.named_rate
+        fps = max(exact(asked), clip.named_rate) if asked else min(2 * clip.named_rate, Fraction(FASTEST))
         # A file can name a higher rate than it has, so only refuse here what is far too long.
         check_work(round(clip.claimed * float(fps - _shared(fps, clip.named_rate)) / 4), clip.size, clip.claimed)
     stamps, last, tick, cuts = clip.survey(out_dir)

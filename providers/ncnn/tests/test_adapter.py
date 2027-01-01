@@ -210,6 +210,15 @@ class Interpolate(unittest.TestCase):
                 value = value + image[:, min(max(row, 0), 39), min(max(column, 0), 49)] * share
             np.testing.assert_allclose(made[:, y, x], value, atol=1e-5)
 
+    def test_the_rate_is_measured_and_not_taken_from_the_header(self):
+        for name, spread in (("named-120.mkv", 5), ("true-120.mkv", 1)):       # five ticks of 1/120 are about 42 ms
+            self.make("-f", "lavfi", "-i", "testsrc2=s=160x96:r=120", "-vf", f"setpts={spread}*N", "-frames:v", "8",
+                      "-fps_mode", "passthrough", "-c:v", "ffv1", self.path(name))
+            self.assertEqual(smooth.Clip(self.path(name)).named_rate, 120)
+        props = self.ask(self.path("named-120.mkv")).get("props", {})
+        self.assertEqual((props.get("original_fps"), props.get("fps")), (23.976, 47.952))
+        self.assertEqual(self.ask(self.path("true-120.mkv")).get("code"), "video.already-smooth")
+
     def test_what_cannot_be_done_is_explained(self):
         ball = self.film("ball.mp4", [picture(n) for n in range(8)])
         tone, text, cut_off = self.path("tone.m4a"), self.path("text.mp4"), self.path("cut-off.mp4")
