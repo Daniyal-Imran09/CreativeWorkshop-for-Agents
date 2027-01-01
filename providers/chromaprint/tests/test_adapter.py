@@ -99,6 +99,18 @@ class FingerprintTests(unittest.TestCase):
                     self.assertGreater(match["similarity"], 0.9)
                     self.assertAlmostEqual(match["offset_seconds"], offset, delta=0.13)
 
+    def test_a_copy_with_its_start_cut_off_needs_enough_seconds(self):
+        sound = melody(1, 200)
+        song = self.wav("song.wav", sound)
+        cut_20, cut_70 = (self.wav(f"cut-{seconds}.wav", sound[seconds * RATE:]) for seconds in (20, 70))
+        for cut, settings, offset in ((cut_20, {}, -20), (cut_70, {"seconds": 200}, -70)):
+            with self.subTest(offset=offset):
+                match = self.data(song, cut, **settings)["comparison"]
+                self.assertGreater(match["similarity"], 0.9)
+                self.assertAlmostEqual(match["offset_seconds"], offset, delta=0.13)
+        # The documented limit: less than half of the 120 seconds analysed overlaps, so the copy is missed.
+        self.assertLess(self.data(song, cut_70)["comparison"]["similarity"], 0.7)
+
     def test_a_repeated_section_does_not_win_over_the_whole_recording(self):
         music = os.path.join(AUDIO, "music.ogg")
         raw = self.data(music)["fingerprint"]
