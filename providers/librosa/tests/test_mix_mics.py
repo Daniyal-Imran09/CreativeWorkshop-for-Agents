@@ -1,6 +1,7 @@
 """Tests for audio.mix.microphones. The voices and the room are made here, so the right mix is known exactly."""
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -145,6 +146,68 @@ class MixMicsTests(unittest.TestCase):
         self.assertAlmostEqual(props["duration"], SECONDS, delta=0.01)
         self.assertEqual([m["speaker"] for m in report], [True, True])
         self.assertTrue(np.isfinite(sound).all())
+
+    def heard_as(self, left, right, name="side.wav", rate=RATE):
+        """What the mixer makes of one microphone file, at the scale of the left channel."""
+        path = os.path.join(self.folder, name)
+        soundfile.write(path, left if right is None else np.stack([left, right], 1), rate, subtype="FLOAT")
+        other = os.path.join(self.folder, "other.wav")
+        soundfile.write(other, self.ben, RATE, subtype="FLOAT")
+        with tempfile.TemporaryDirectory(dir=self.folder) as work:
+            return soundfile.read(mix_mics._convert({name: path, "z.wav": other}, work)[0][1])[0]
+
+    def smooth_voice(self):
+        """A low tone without syllables, in which every leap would show."""
+        return 0.2 * np.sin(2 * np.pi * 150 * np.arange(4 * RATE) / RATE)
+
+    def turned(self, sound, *times):
+        """The sound, upside down between every two times."""
+        sign = np.ones(len(sound))
+        for time in times:
+            sign[round(time * RATE):] *= -1
+        return sound * sign
+
+    def test_ordinary_microphones_are_mixed_to_one_channel_as_before(self):
+        noise = np.random.default_rng(3).normal(0, 0.1, len(self.anna))
+        for name, right in (("mono", None), ("equal", self.anna), ("left only", 0 * self.anna), ("different", noise)):
+            with self.subTest(name):
+                sound = self.heard_as(self.anna, right)
+                subprocess.run([mix_mics.imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-y", "-i", os.path.join(self.folder, "side.wav"),
+                                "-ac", "1", "-c:a", "pcm_f32le", os.path.join(self.folder, "before.wav")], check=True)
+                np.testing.assert_array_equal(sound, soundfile.read(os.path.join(self.folder, "before.wav"))[0])
+
+    def test_a_microphone_with_opposite_channels_is_heard(self):
+        equal = self.heard_as(self.anna, self.anna)
+        np.testing.assert_allclose(self.heard_as(self.anna, -self.anna), equal, atol=1e-6)
+
+    def test_a_change_between_normal_and_opposite_makes_no_click(self):
+        voice, scale = self.smooth_voice(), np.sqrt(2)
+        for name, left, right in (
+                ("right turns over", voice, self.turned(voice, 1.2347)),
+                ("left turns over", self.turned(voice, 1.2347), voice),
+                ("right turns over for a while", voice, self.turned(voice, 1.2347, 2.7113)),
+                ("left turns over for a while", self.turned(voice, 1.2347, 2.7113), voice),
+                ("only for a moment", voice, self.turned(voice, 1.2347, 1.2999)),
+                ("right, and then left", self.turned(voice, 2.7113), self.turned(voice, 1.2347)),
+                ("opposite at the start", voice, -self.turned(voice, 1.2347)),
+                ("in the first moment", voice, self.turned(voice, 0.0107))):
+            with self.subTest(name):
+                sound = self.heard_as(left, right)
+                sign = np.sign(np.dot(sound[:RATE], voice[:RATE]))
+                np.testing.assert_allclose(sign * sound, scale * voice, atol=0.001)
+
+    def test_a_change_after_half_a_minute_makes_no_click(self):
+        voice = np.tile(self.smooth_voice(), 9)                 # the file is read in blocks of 30 seconds
+        np.testing.assert_allclose(self.heard_as(voice, self.turned(voice, 30.0051)), np.sqrt(2) * voice, atol=0.001)
+
+    def test_opposite_microphones_give_the_same_conversation(self):
+        anna, ben = self.heard(self.anna, [self.ben], seed=1), self.heard(self.ben, [self.anna], gain=0.25, seed=2)
+        wanted, report, _ = self.mix({"anna.wav": np.stack([anna, anna], 1), "ben.wav": np.stack([ben, ben], 1)})
+        for name, right in (("whole", -anna), ("partly", self.turned(anna, 2.0113))):
+            with self.subTest(name):
+                sound, found, _ = self.mix({"anna.wav": np.stack([anna, right], 1), "ben.wav": np.stack([ben, ben], 1)})
+                self.assertEqual(found, report)
+                self.assertLess(db(sound - wanted), db(wanted) - 50)
 
     def test_says_what_is_wrong(self):
         silent = np.zeros(RATE)

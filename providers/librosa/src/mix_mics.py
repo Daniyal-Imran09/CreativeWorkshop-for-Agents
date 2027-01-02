@@ -7,6 +7,7 @@ speaker. The open microphones share one amount of gain, so the noise stays the s
 """
 import json
 import os
+import re
 import subprocess
 import tempfile
 
@@ -16,7 +17,7 @@ import soundfile
 from scipy import ndimage, signal
 
 from fit_music import Stop
-from mic_sync import Stop as ArchiveStop
+from mic_sync import Stop as ArchiveStop, _streams
 from multicam_media import extract_archive
 
 RATE = 48000
@@ -31,6 +32,86 @@ AHEAD, HOLD = 6, 25                     # steps a microphone opens early and sta
 SHORTEST = 30                           # steps somebody has to speak to count as a speaker
 MOST_GAIN = 20.0                        # dB by which a quiet speaker is raised, or a loud one lowered
 QUIET = -120.0                          # dB that stand for silence
+PART, FADE = RATE // 50, RATE // 200    # samples for which left and right are judged, and for a change between two mixes
+LEFT_OVER = 0.01                        # of the energy of the louder channel: with less, the mix has lost the sound
+
+
+def _two_mixes(path):
+    """Blocks of a stereo file, with the normal mix and the difference of left and right as columns.
+
+    Turning one side over and mixing as always gives the difference, as loud as FFmpeg makes the mix itself."""
+    mono = f"aresample={RATE}:ochl=mono:osf=flt"
+    process = subprocess.Popen(
+        [imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-nostdin", "-i", path, "-filter_complex",
+         f"[0:a:0]asplit[a][b];[a]{mono}[mix];[b]pan=stereo|c0=c0|c1=-1*c1,{mono}[other];"
+         "[mix][other]join=inputs=2:channel_layout=stereo:map=0.0-FL|1.0-FR[both]",
+         "-map", "[both]", "-t", str(LONGEST + 1), "-f", "f32le", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        while data := process.stdout.read(BLOCK * 8):
+            yield np.frombuffer(data[:len(data) // 8 * 8], "<f4").reshape(-1, 2)
+        if process.wait():
+            raise ValueError("the sound could not be read to its end")
+    finally:
+        process.kill()
+        process.stdout.close()
+        process.wait()
+
+
+def _weights(hidden, jumps):
+    """(samples, weights of the two mixes at each) that bring the sound through every change without a click.
+
+    `hidden` says for each part whether its normal mix is lost, and `jumps` how far left and right leap in it.
+    When one channel turns over, one mix stops dead and the other starts, but the other channel goes straight on.
+    So that channel alone is heard around the change, and what follows gets the sign that continues it."""
+    change = np.flatnonzero(hidden[1:] != hidden[:-1])
+    kind = hidden.astype(int)
+    kind[change] = kind[change + 1] = 2                     # 0 the mix, 1 the difference, 2 one channel
+    starts = np.flatnonzero(np.diff(kind, prepend=-1))
+    at, weights, sign, side, signs = [], [], 1, 0, (1, -1 if hidden[0] else 1)
+    for start, end in zip(starts, [*starts[1:], len(kind)]):
+        if kind[start] == 2:
+            side = int(jumps[start:end, 1].max() < 0.5 * jumps[start:end, 0].max())
+            sign = signs[side]
+            weight = (sign, -sign if side else sign)        # left is the mix and the difference, right is one less the other
+        elif kind[start] == 1:
+            sign = -sign if side else sign
+            weight, signs, side = (0, sign), (sign, -sign), 0
+        else:
+            weight, signs, side = (sign, 0), (sign, sign), 0
+        if weights:
+            early = FADE if kind[start] == 2 else 0         # the fades lie outside the stretch with one channel
+            at += [start * PART - early, start * PART - early + FADE]
+            weights += [weights[-1], weight]
+        else:
+            at, weights = [0], [weight]
+    return np.array(at), np.array(weights, float)
+
+
+def _listen(path, wav):
+    """Write a stereo file as one channel. Left and right can be opposite, all the time or for a while, and then the
+    normal mix is silent. Their difference is used there."""
+    hidden, jumps, last = [], [], np.zeros((2, 1), np.float32)
+    with soundfile.SoundFile(wav, "w", RATE, 1, subtype="FLOAT") as f:
+        for block in _two_mixes(path):
+            f.write(block[:, 0])
+            mix, other = np.pad(block, ((0, -len(block) % PART), (0, 0))).T
+            sides = np.stack([mix + other, mix - other])        # left and right
+            leaps = np.abs(np.diff(sides, axis=1, prepend=last))
+            last = sides[:, -1:]
+            jumps.append(leaps.reshape(2, -1, PART).max(axis=2).T)
+            mix, other = mix.reshape(-1, PART), other.reshape(-1, PART)
+            a, b, both = (np.einsum("ij,ij->i", x, y, dtype=float) for x, y in ((mix, mix), (other, other), (mix, other)))
+            hidden.append(a < LEFT_OVER * (a + b + 2 * np.abs(both)))       # the energy of the louder channel
+    hidden = np.concatenate(hidden) if hidden else np.zeros(1, bool)
+    if not hidden.any():
+        return
+    at, weights = _weights(hidden, np.concatenate(jumps))
+    start = 0
+    with soundfile.SoundFile(wav, "w", RATE, 1, subtype="FLOAT") as f:
+        for block in _two_mixes(path):
+            here = np.arange(start, start + len(block))
+            f.write(sum(block[:, i] * np.interp(here, at, weights[:, i]) for i in (0, 1)))
+            start += len(block)
 
 
 def _convert(files, work):
@@ -41,11 +122,18 @@ def _convert(files, work):
     done = []
     for number, name in enumerate(sorted(files)):
         wav = os.path.join(work, f"mic-{number}.wav")
-        run = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-nostdin", "-i", str(files[name]),
-                              "-map", "0:a:0", "-ac", "1", "-ar", str(RATE), "-t", str(LONGEST + 1), "-c:a", "pcm_f32le", wav],
-                             capture_output=True, text=True, encoding="utf-8", errors="replace")
-        if run.returncode or not os.path.isfile(wav):
-            raise Stop("audio.no-sound", f"no sound could be read from {name}", "take it out of the ZIP, or export it again")
+        sound = re.search(r": Audio: .*? Hz, ([^,\n]+)", _streams(str(files[name])))
+        if sound and sound[1].strip() in ("stereo", "2 channels", "downmix"):
+            try:
+                _listen(str(files[name]), wav)
+            except ValueError:
+                raise Stop("audio.no-sound", f"no sound could be read from {name}", "take it out of the ZIP, or export it again") from None
+        else:
+            run = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-nostdin", "-i", str(files[name]),
+                                  "-map", "0:a:0", "-ac", "1", "-ar", str(RATE), "-t", str(LONGEST + 1), "-c:a", "pcm_f32le", wav],
+                                 capture_output=True, text=True, encoding="utf-8", errors="replace")
+            if run.returncode or not os.path.isfile(wav):
+                raise Stop("audio.no-sound", f"no sound could be read from {name}", "take it out of the ZIP, or export it again")
         if soundfile.info(wav).frames > LONGEST * RATE:
             raise Stop("audio.too-long", f"{name} is longer than {LONGEST // 3600} hours", "mix the recording in parts")
         done.append((name, wav))

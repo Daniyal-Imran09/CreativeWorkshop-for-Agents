@@ -14,7 +14,7 @@ import numpy as np
 
 from multicam import assigned_channels, invoke
 from multicam_media import inspect, render_sound
-from multicam_speakers import separate, speaker_error, speaker_proposals
+from multicam_speakers import _energy, separate, speaker_error, speaker_proposals
 
 
 class SpeakerTests(unittest.TestCase):
@@ -69,6 +69,28 @@ class SpeakerTests(unittest.TestCase):
             np.testing.assert_allclose(samples[:, 0], samples[:, 1], atol=0.005)
             self.assertGreater(float(np.std(samples[:RATE])), 0.001)
             self.assertGreater(float(np.std(samples[7 * 48_000:8 * 48_000])), 0.001)
+
+    def test_a_microphone_with_opposite_channels_has_energy(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            at = np.arange(4 * 48_000) / 48_000
+            voice = 0.3 * np.sin(2 * np.pi * 300 * at) * ((at % 1) < 0.6)
+            silent, turned = 0 * voice, np.where(at < 1.3137, voice, -voice)
+
+            def energy(name, *channels):
+                raw, wave = root / "in.f32", root / f"{name}.wav"
+                np.column_stack(channels).astype("<f4").tofile(raw)
+                subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "f32le", "-ar", "48000", "-ac", str(len(channels)),
+                                "-i", str(raw), "-c:a", "pcm_s24le", str(wave)], check=True, capture_output=True)
+                return _energy(inspect(name, wave, 5, picture=False), None, root / "out.f32", 5)
+
+            mono, equal, left = energy("mono", voice), energy("equal", voice, voice), energy("left", voice, silent)
+            self.assertEqual(len(mono), 40)
+            np.testing.assert_allclose(mono[1:5], 0.3 / np.sqrt(2), rtol=0.01)
+            np.testing.assert_allclose(equal, mono, atol=1e-5)
+            np.testing.assert_allclose(left, mono / 2, atol=1e-5)
+            np.testing.assert_allclose(energy("opposite", voice, -voice), equal, atol=1e-5)
+            np.testing.assert_allclose(np.delete(energy("partly", voice, turned), 13), np.delete(equal, 13), atol=1e-3)
 
     def test_identical_sources_report_measured_separation(self):
         track = np.tile([0.02, 0.03, 0.04], 50)

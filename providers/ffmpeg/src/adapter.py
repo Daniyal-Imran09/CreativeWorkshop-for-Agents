@@ -36,6 +36,7 @@ import subtitle_readable  # noqa: E402
 import subtitle_sync  # noqa: E402
 import sound_mix  # noqa: E402
 import mono_compat  # noqa: E402
+import opposite  # noqa: E402
 import package_stream as streams  # noqa: E402
 import sprite_sheet as sprites  # noqa: E402
 import speed_ramp as ramps  # noqa: E402
@@ -4387,7 +4388,8 @@ def video_generate_audiogram(inp, s, out_dir, cover=None):
     width = _even(int(s.get("width", 360)))
     height = _even(width / _ratio(s.get("aspect", "9:16")))
     color, back = _hex(s.get("color", "#FFFFFF"), "color"), _hex(s.get("background", "#17132B"), "background")
-    seconds = _probe(inp)["duration"]
+    info = _probe(inp)
+    seconds = info["duration"]
     if seconds <= 0:
         raise ValueError("this recording is empty")
     short = min(width, height)
@@ -4411,14 +4413,23 @@ def video_generate_audiogram(inp, s, out_dir, cover=None):
         scene = (f"gradients=s={width}x{height}:r=30:d={seconds:.3f}:c0=0x{lighter}:c1=0x{back}:x0=0:y0=0:x1={width}:y1={height}"
                  f":speed=0.00001:n=2:seed=1[scene]")
         middle = 0.42
+    # Opposite channels cancel out in the mix and would draw a flat line, so such a recording is listened to first.
+    heard, source = os.path.join(out_dir, "heard.f32"), "0:a"
+    if info["channels"] == 2 and opposite.listen(FFMPEG, inp, info["sample_rate"], heard):
+        source = f"{args.count('-i')}:a"
+        args += ["-f", "f32le", "-ar", str(info["sample_rate"]), "-ac", "1", "-i", heard]
     # one column of sound per bar, enlarged without smoothing, then gaps cut between the bars
-    wave = (f"[0:a]aformat=channel_layouts=mono,dynaudnorm=f=250:g=15,showwaves=s={bars}x{wave_h}:mode=cline:rate=30:"
+    wave = (f"[{source}]aformat=channel_layouts=mono,dynaudnorm=f=250:g=15,showwaves=s={bars}x{wave_h}:mode=cline:rate=30:"
             f"scale=sqrt:draw=full:colors=0x{color},format=rgba,scale={wave_w}:{wave_h}:flags=neighbor,"
             f"drawgrid=x=0:y=-1:w={pitch}:h={wave_h * 2}:t={max(2, round(pitch * .4))}:c=black@0:replace=1[wave]")
     out = os.path.join(out_dir, "audiogram.mp4")
-    _run(args + ["-filter_complex", f"{scene};{wave};[scene][wave]overlay=(W-w)/2:H*{middle:.4f}-h/2:shortest=1,format=yuv420p[v]",
-                 "-map", "[v]", "-map", "0:a:0", "-c:v", "libx264", "-preset", "fast", "-crf", "19", "-c:a", "aac",
-                 "-b:a", "192k", "-ar", "48000", "-t", f"{seconds:.3f}", "-movflags", "+faststart", out])
+    try:
+        _run(args + ["-filter_complex", f"{scene};{wave};[scene][wave]overlay=(W-w)/2:H*{middle:.4f}-h/2:shortest=1,format=yuv420p[v]",
+                     "-map", "[v]", "-map", "0:a:0", "-c:v", "libx264", "-preset", "fast", "-crf", "19", "-c:a", "aac",
+                     "-b:a", "192k", "-ar", "48000", "-t", f"{seconds:.3f}", "-movflags", "+faststart", out])
+    finally:
+        if os.path.exists(heard):
+            os.remove(heard)
     return {"video": _video_out(out, "mp4")}
 
 
@@ -4954,7 +4965,10 @@ def audio_mix_duck(inp, s, out_dir, music, *, original_volume=1.0):
     gain = -14 - loudness if loudness > -69 else 0      # -70 means silence
     # The key is the voice with its pauses cut to silence and its words made very loud. Under it the
     # compressor takes nearly everything away, and `mix` puts back exactly the part that should stay.
-    key = (f"aformat=channel_layouts=mono,volume={gain:.2f}dB,"
+    # Left and right stay apart in it, because opposite channels cancel out when they are mixed. The 3 dB make
+    # up for the mix, which FFmpeg makes that much louder.
+    stereo = voice_info["channels"] == 2
+    key = (f"aformat=channel_layouts={'stereo' if stereo else 'mono'},volume={gain + (3.01 if stereo else 0):.2f}dB,"
            "agate=threshold=0.025:ratio=9000:range=0:attack=5:release=50,volume=26dB,alimiter=limit=1:level=0,apad")
     keep = 10 ** (-float(s.get("reduction", 12.0)) / 20)
     # measured: from this key level the music is fully back after about 3.6 times the release
@@ -4966,7 +4980,7 @@ def audio_mix_duck(inp, s, out_dir, music, *, original_volume=1.0):
     voice = "[voice]" if original_volume == 1 else f"[dry];[dry]volume={original_volume:.5f}:precision=double[voice]"
     graph = (f"[0:a:0]{voice_sound},asplit[words]{voice};[words]{key},{block}[key];"
              f"[1:a:0]{music_sound},volume={float(s.get('music_volume', 1.0)):.4f}:precision=double,{block}[bed];"
-             f"[bed][key]sidechaincompress=threshold=0.001:ratio=20:attack=20:release={release:.1f}:mix={1 - keep:.5f}[under];"
+             f"[bed][key]sidechaincompress=threshold=0.001:link=average:ratio=20:attack=20:release={release:.1f}:mix={1 - keep:.5f}[under];"
              f"[voice][under]amix=inputs=2:duration={ends}:normalize=0,alimiter=limit=0.98:level=0:latency=1[aout]")
     out = os.path.join(out_dir, "ducked.wav")
     _run(["-i", inp, "-i", music, "-filter_complex", graph, "-map", "[aout]",

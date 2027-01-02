@@ -4,11 +4,11 @@ Speech is found from short-time loudness. Each candidate timing maps a cue time 
 to scale * t + offset. The candidate whose captions sit on speech, and off silence,
 is kept. Common frame-rate ratios are tried when speed correction is on.
 """
-import array
 import math
 import os
 import re
-import subprocess
+
+import opposite
 
 RATE = 8000
 WINDOW = 160  # 20 ms at 8 kHz
@@ -37,31 +37,16 @@ INLINE_TIME = re.compile(r"<((?:\d+:){1,2}\d{2}\.\d{1,3})>")
 
 def decode_loudness(ffmpeg, path):
     """RMS of each 20 ms window of the first audio stream, in dB."""
-    command = [
-        ffmpeg, "-nostdin", "-v", "error", "-i", path, "-map", "0:a:0",
-        "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-ar", str(RATE), "-f", "s16le", "pipe:1",
-    ]
-    proc = subprocess.run(command, capture_output=True)
-    if proc.returncode != 0:
-        tail = (proc.stderr or b"").decode("utf-8", "replace").strip().splitlines()[-4:]
-        raise ValueError("could not read the sound of the video: " + " ".join(tail))
-    samples = array.array("h")
-    samples.frombytes(proc.stdout[: len(proc.stdout) - (len(proc.stdout) % 2)])
-    if sys_little_endian() is False:
-        samples.byteswap()
     levels = []
-    for start in range(0, len(samples) - WINDOW + 1, WINDOW):
-        total = 0
-        for sample in samples[start:start + WINDOW]:
-            total += sample * sample
-        rms = math.sqrt(total / WINDOW) / 32768.0
-        levels.append(20.0 * math.log10(rms) if rms > 1e-8 else -160.0)
+    try:
+        for samples, _ in opposite.windows(ffmpeg, path, RATE, "h", strict=True):
+            if len(samples) < WINDOW:
+                break
+            rms = math.sqrt(math.sumprod(samples, samples) / WINDOW) / 32768.0
+            levels.append(20.0 * math.log10(rms) if rms > 1e-8 else -160.0)
+    except ValueError as problem:
+        raise ValueError(f"could not read the sound of the video: {problem}") from None
     return levels
-
-
-def sys_little_endian():
-    import sys
-    return sys.byteorder == "little"
 
 
 def speech_mask(levels):

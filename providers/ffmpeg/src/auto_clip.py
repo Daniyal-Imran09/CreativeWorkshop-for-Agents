@@ -3,12 +3,13 @@
 Standard library only. Speech and pauses come from short level windows of the decoded soundtrack,
 scene changes come from the picture, and the edit is rendered in one pass.
 """
-import array
 import json
 import math
 import os
 import re
 import subprocess
+
+import opposite
 
 RATE = 16000
 HOP = 0.02            # seconds per level window
@@ -26,30 +27,15 @@ def _run(ffmpeg, args):
 
 def envelope(ffmpeg, path, start=0.0, length=None):
     """Level in dB of every 20 ms window of the soundtrack, and the peak level of the decoded samples."""
-    args = []
-    if start > 0:
-        args += ["-ss", f"{start:.4f}"]
-    args += ["-i", path]
-    if length is not None:
-        args += ["-t", f"{length:.4f}"]
-    proc = subprocess.run([ffmpeg, "-hide_banner", "-nostdin", "-v", "error"] + args +
-                          ["-map", "0:a:0", "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-ar", str(RATE), "-f", "f32le", "-acodec", "pcm_f32le", "-"],
-                          capture_output=True)
-    data = array.array("f")
-    usable = len(proc.stdout) - (len(proc.stdout) % 4)
-    data.frombytes(proc.stdout[:usable])
-    hop = int(RATE * HOP)
+    seek = ["-ss", f"{start:.4f}"] if start > 0 else []
+    limit = ["-t", f"{length:.4f}"] if length is not None else []
     levels = []
     peak = 0.0
-    for i in range(0, len(data), hop):
-        chunk = data[i:i + hop]
-        if not chunk:
-            break
+    for chunk, _ in opposite.windows(ffmpeg, path, RATE, seek=seek, length=limit):
         total = 0.0
         for sample in chunk:
             total += sample * sample
-            if abs(sample) > peak:
-                peak = abs(sample)
+        peak = max(peak, max(chunk), -min(chunk))
         rms = math.sqrt(total / len(chunk))
         levels.append(max(FLOOR_DB, 20 * math.log10(rms)) if rms > 0 else FLOOR_DB)
     peak_db = max(FLOOR_DB, 20 * math.log10(peak)) if peak > 0 else FLOOR_DB
