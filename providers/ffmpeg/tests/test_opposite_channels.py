@@ -194,6 +194,33 @@ class OppositeChannelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "could not read the sound of the video: .+"):
             subtitle_sync.decode_loudness(FFMPEG, os.path.join(self.folder.name, "missing.wav"))
 
+    # a video for a small file size
+
+    def fitted(self, name, target_mb=0.15):
+        """(channels, level in dB of every 20 ms) of the sound after the video was brought under a small size."""
+        video = os.path.join(self.folder.name, f"{name}.mkv")
+        subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15:duration=6,noise=alls=20:allf=t",
+                        "-i", self.paths[name], "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "copy", video], check=True)
+        made = adapter.video_encode_fit_size(video, {"target_mb": target_mb}, self.out())["video"]
+        self.assertLessEqual(os.path.getsize(made["path"]), target_mb * 1_000_000)
+        raw = subprocess.run([FFMPEG, "-v", "error", "-i", made["path"], "-map", "0:a:0", "-af", "pan=mono|c0=c0", "-ar", "16000",
+                              "-f", "f32le", "-"], capture_output=True, check=True).stdout
+        samples = array.array("f", raw[:len(raw) // 1280 * 1280])
+        return adapter._probe(made["path"])["channels"], [decibels(samples[at:at + 320]) for at in range(0, len(samples), 320)]
+
+    def test_opposite_sound_survives_a_small_file_size(self):
+        for name in ("opposite", "partly"):
+            with self.subTest(name):
+                channels, levels = self.fitted(name)
+                self.assertEqual(channels, 2)
+                for start, end in ((0.6, 1.2), (1.5, 2.1), (3.1, 5.2)):     # the words, before and after the turn
+                    self.assertGreater(min(levels[round(start * 50):round(end * 50)]), -30)
+
+    def test_ordinary_sound_gets_one_channel_in_a_small_file(self):
+        for name in ("equal", "left"):
+            with self.subTest(name):
+                self.assertEqual(self.fitted(name)[0], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

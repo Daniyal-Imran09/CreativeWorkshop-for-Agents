@@ -1963,7 +1963,9 @@ def video_encode_fit_size(inp, s, out_dir):
     look = f"fps={rate:g}," + _sdr(info)
     look += f"scale={new_width}:{new_height}:flags=lanczos,setsar=1" if resized else (_square(info) or "null,").rstrip(",")
     if sound:
-        audio_map += ["-b:a", str(audio)] + ["-ac", "1" if audio <= 48_000 or info["channels"] == 1 else "2"]
+        # So few bits are better spent on one channel, unless left and right are opposite and would cancel out in it.
+        mono = info["channels"] == 1 or (audio <= 48_000 and not any(lost for _, lost in opposite.windows(FFMPEG, inp, 16000)))
+        audio_map += ["-b:a", str(audio), "-ac", "1" if mono else "2"]
 
     with tempfile.TemporaryDirectory() as work:
         encode = _two_pass(source, look, audio_map, video, preset, out, os.path.join(work, "pass"))

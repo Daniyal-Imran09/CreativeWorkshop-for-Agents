@@ -13,7 +13,8 @@ from test_multicam_clock import RATE, source
 import numpy as np
 
 from multicam import assigned_channels, invoke
-from multicam_media import inspect, render_sound
+from multicam_clock import measure_clip
+from multicam_media import inspect, matching_sound, render_sound
 from multicam_speakers import _energy, separate, speaker_error, speaker_proposals
 
 
@@ -91,6 +92,36 @@ class SpeakerTests(unittest.TestCase):
             np.testing.assert_allclose(left, mono / 2, atol=1e-5)
             np.testing.assert_allclose(energy("opposite", voice, -voice), equal, atol=1e-5)
             np.testing.assert_allclose(np.delete(energy("partly", voice, turned), 13), np.delete(equal, 13), atol=1e-3)
+
+    def test_opposite_channels_are_matched_like_ordinary_ones(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            scene = source(40, 21)
+            clip = scene[3 * RATE:28 * RATE]
+            turned = np.where(np.arange(len(clip)) < 4.0137 * RATE, clip, -clip)
+
+            def matched(name, *channels):
+                raw, wave, out = root / "in.f32", root / f"{name}.wav", root / f"{name}.f32"
+                np.column_stack(channels).astype("<f4").tofile(raw)
+                subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "f32le", "-ar", str(RATE), "-ac", str(len(channels)),
+                                "-i", str(raw), "-c:a", "pcm_f32le", str(wave)], check=True, capture_output=True)
+                sound = matching_sound(inspect(name, wave, 30, picture=False), out, 30)
+                self.assertIsInstance(sound, np.memmap)             # a long take is not read into memory
+                try:
+                    return np.array(sound)
+                finally:
+                    sound._mmap.close()
+
+            np.testing.assert_array_equal(matched("mono", clip), clip)
+            np.testing.assert_array_equal(matched("equal", clip, clip), clip)
+            np.testing.assert_array_equal(matched("left", clip, 0 * clip), clip / 2)
+            for name, right in (("opposite", -clip), ("partly", turned)):
+                with self.subTest(name):
+                    sound = matched(name, clip, right)
+                    found = measure_clip(name, sound, scene)
+                    self.assertGreater(len(found.local), 5)
+                    np.testing.assert_allclose(found.reference - found.local, 3, atol=0.001)
+            self.assertEqual([path.name for path in root.glob("*.other")], [])
 
     def test_identical_sources_report_measured_separation(self):
         track = np.tile([0.02, 0.03, 0.04], 50)

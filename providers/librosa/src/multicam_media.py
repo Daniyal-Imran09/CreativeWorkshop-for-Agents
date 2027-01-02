@@ -208,10 +208,23 @@ def audio_ranges(path):
 
 
 def matching_sound(media, path, limit):
-    run([FFMPEG, "-hide_banner", "-v", "error", "-xerror", "-nostdin", "-y",
-         "-i", str(media.path), "-map", "0:a:0",
-         "-af", f"aresample=async=1:first_pts=0,aresample={mic_sync.RATE}:out_chlayout=mono:rematrix_maxval=1",
-         "-t", str(limit + 1), "-f", "f32le", str(path)], media.name)
+    def mixed(sides, target):
+        run([FFMPEG, "-hide_banner", "-v", "error", "-xerror", "-nostdin", "-y",
+             "-i", str(media.path), "-map", "0:a:0",
+             "-af", f"{sides}aresample=async=1:first_pts=0,aresample={mic_sync.RATE}:out_chlayout=mono:rematrix_maxval=1",
+             "-t", str(limit + 1), "-f", "f32le", str(target)], media.name)
+
+    mixed("", path)
+    if media.channels == 2:
+        turned = path.with_name(path.name + ".other")
+        mixed(f"{mic_sync.TURNED},", turned)
+        sound, other = np.memmap(path, mode="r+", dtype="<f4"), np.memmap(turned, mode="r", dtype="<f4")
+        try:
+            mic_sync.hear(sound, other)
+        finally:
+            sound._mmap.close()
+            other._mmap.close()
+            turned.unlink()
     return np.memmap(path, mode="r", dtype="<f4")
 
 

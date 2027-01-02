@@ -31,6 +31,8 @@ MOST_RIVAL, MOST_ALONE = 0.85, 0.6      # a second place that fits almost as wel
 NEAR = 0.08                             # seconds around the rough place where waveforms are compared
 SPREAD = 0.012                          # seconds: people and microphones move, and sound takes 3 ms per metre
 FADE = 0.25
+LEFT_OVER = 0.01                        # of the energy of the louder channel: with less, the mix has lost the sound
+TURNED = "pan=stereo|c0=c0|c1=-1*c1"    # one side upside down: mixed as always, this gives the difference of the two
 
 
 class Stop(Exception):
@@ -48,17 +50,52 @@ def _streams(path):
                           encoding="utf-8", errors="replace").stderr
 
 
+def is_stereo(streams):
+    """Whether the first sound has two channels. Any other number is mixed as FFmpeg does it."""
+    sound = re.search(r": Audio: .*? Hz, ([^,\n]+)", streams)
+    return bool(sound) and sound[1].strip() in ("stereo", "2 channels", "downmix")
+
+
+def left_over(mix, other, part):
+    """The energy of the normal mix in every `part` samples, as a share of the louder channel's. Silence counts as 1.
+
+    `other` is the difference of left and right at the same scale."""
+    mix, other = (np.pad(sound, (0, -len(sound) % part)).reshape(-1, part) for sound in (mix, other))
+    a, b, both = (np.einsum("ij,ij->i", x, y, dtype=float) for x, y in ((mix, mix), (other, other), (mix, other)))
+    loudest = a + b + 2 * np.abs(both)
+    return np.divide(a, loudest, out=np.ones(len(a)), where=loudest > 0)
+
+
+def hear(sound, other):
+    """Put the difference of left and right into the mix, every 20 ms where they are opposite and the mix is lost."""
+    part = RATE // 50
+    for first in range(0, min(len(sound), len(other)), 1000 * part):
+        turned = other[first:first + 1000 * part]
+        mix = sound[first:first + len(turned)]
+        lost = np.repeat(left_over(mix, turned[:len(mix)], part) < LEFT_OVER, part)[:len(mix)]
+        mix[lost] = turned[:len(mix)][lost]
+
+
 def _decode(path):
-    # A camera's sound may start after its picture, or skip; both are kept as silence so the times stay true.
-    done = subprocess.run([FFMPEG, "-v", "error", "-nostdin", "-i", path, "-map", "0:a:0", "-af",
-                           f"aresample=async=1:first_pts=0,aresample={RATE}:out_chlayout=mono:rematrix_maxval=1",
-                           "-f", "f32le", "-"], capture_output=True)
-    if done.returncode:
-        raise RuntimeError("\n".join(done.stderr.decode("utf-8", "replace").strip().splitlines()[-4:]))
-    sound = np.frombuffer(done.stdout, "<f4")
+    def mixed(sides, target):
+        # A camera's sound may start after its picture, or skip; both are kept as silence so the times stay true.
+        done = subprocess.run([FFMPEG, "-v", "error", "-nostdin", "-i", path, "-map", "0:a:0", "-af",
+                               f"{sides}aresample=async=1:first_pts=0,aresample={RATE}:out_chlayout=mono:rematrix_maxval=1",
+                               "-f", "f32le", "-"], stdout=target, stderr=subprocess.PIPE)
+        if done.returncode:
+            raise RuntimeError("\n".join(done.stderr.decode("utf-8", "replace").strip().splitlines()[-4:]))
+        target.seek(0)
+
+    with tempfile.TemporaryFile() as target:
+        mixed("", target)
+        sound = np.fromfile(target, "<f4")
     if len(sound) < RATE * SHORTEST:
         raise Stop("audio.sync-too-short", f"there are less than {SHORTEST} seconds of sound in one of the files",
                    "use a longer take; matching needs a few seconds that both microphones heard")
+    if is_stereo(_streams(path)):
+        with tempfile.TemporaryFile() as target:
+            mixed(f"{TURNED},", target)
+            hear(sound, np.fromfile(target, "<f4"))
     return sound
 
 

@@ -5,25 +5,16 @@ import math
 
 import numpy as np
 
-from mic_sync import RATE, Stop
+from mic_sync import RATE, TURNED, Stop, hear
 from multicam_clock import fit_camera, measure_clip
 from multicam_media import FFMPEG, inspect, matching_sound, refuse, run
 
 
 STEP = Fraction(1, 10)
 BLOCK = RATE // 10
-PART = RATE // 50
 SEPARATION_DB = 6.0
 MIN_WINDOWS = 8
 STABLE_WINDOWS = 3
-
-
-def _hear(mix, other):
-    """The normal mix of every 20 ms, or the difference of left and right where they are opposite and the mix is lost."""
-    parts, others = mix.reshape(-1, PART).astype(float), other.reshape(-1, PART).astype(float)
-    loudest = np.maximum(((parts + others) ** 2).sum(axis=1), ((parts - others) ** 2).sum(axis=1))
-    hidden = (parts ** 2).sum(axis=1) < 0.01 * loudest
-    return np.where(hidden[:, None], other.reshape(-1, PART), mix.reshape(-1, PART)).reshape(-1)
 
 
 def _energy(media, channel, target, limit):
@@ -33,19 +24,17 @@ def _energy(media, channel, target, limit):
     downmix = f"pan=mono|c0=c{channel - 1}" if channel else "aformat=channel_layouts=mono"
     sounds = [(target, downmix)]
     if media.channels == 2 and not channel:     # turning one side over first gives the difference, at the same scale
-        sounds.append((target.with_name(target.name + ".other"), f"pan=stereo|c0=c0|c1=-1*c1,{downmix}"))
+        sounds.append((target.with_name(target.name + ".other"), f"{TURNED},{downmix}"))
     for path, mono in sounds:
         run([FFMPEG, "-v", "error", "-xerror", "-nostdin", "-y", "-i", str(media.path), "-map", "0:a:0",
              "-af", f"{mono},aresample=async=1:first_pts=0,aresample={RATE}", "-t", str(limit + 1),
              "-f", "f32le", str(path)], media.name)
     blocks = []
     with open(sounds[0][0], "rb") as samples, open(sounds[-1][0], "rb") as others:
-        while data := samples.read(4 * BLOCK * 100):
-            wave = np.frombuffer(data, dtype="<f4")
-            complete = len(wave) // BLOCK
-            wave = wave[:complete * BLOCK]
+        while len(wave := np.fromfile(samples, "<f4", BLOCK * 100)):
+            wave = wave[:len(wave) // BLOCK * BLOCK]
             if len(sounds) == 2:
-                wave = _hear(wave, np.frombuffer(others.read(len(data)), dtype="<f4")[:len(wave)])
+                hear(wave, np.fromfile(others, "<f4", BLOCK * 100))
             blocks.extend(np.sqrt(np.mean(wave.reshape(-1, BLOCK) ** 2, axis=1)))
     for path, _ in sounds:
         path.unlink()

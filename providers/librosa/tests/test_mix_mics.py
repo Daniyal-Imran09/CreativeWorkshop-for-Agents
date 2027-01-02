@@ -9,11 +9,13 @@ import zipfile
 
 import numpy as np
 import soundfile
+from scipy import signal
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "src"))
 import mix_mics  # noqa: E402
 
+SPEECH = os.path.join(HERE, *[os.pardir] * 3, "conformance", "fixtures", "audio", "speech.flac")
 RATE = 48000
 SECONDS = 12
 
@@ -195,6 +197,21 @@ class MixMicsTests(unittest.TestCase):
                 sound = self.heard_as(left, right)
                 sign = np.sign(np.dot(sound[:RATE], voice[:RATE]))
                 np.testing.assert_allclose(sign * sound, scale * voice, atol=0.001)
+
+    def test_nearly_opposite_sides_do_not_make_the_voice_jump(self):
+        speech, rate = soundfile.read(SPEECH)           # real words, because in them the share of the mix changes all the time
+        voice = signal.resample_poly(speech, RATE, rate)[:6 * RATE]
+        hiss = np.random.default_rng(5).normal(0, 0.005, (2, len(voice)))
+        late = np.roll(voice, 2)
+        for name, left, right in (("hiss", voice + hiss[0], voice + hiss[1]), ("quieter", voice, 0.8 * voice), ("late", voice, late)):
+            with self.subTest(name):
+                equal, sound = (10 * np.log10(np.mean(self.heard_as(left, side).reshape(-1, RATE // 50) ** 2, axis=1) + 1e-12)
+                                for side in (right, 2 * (hiss[1] if name == "hiss" else 0) - right))
+                talking = equal > -35
+                self.assertGreater(talking.sum(), 100)
+                off = (sound - equal)[talking]
+                self.assertLess(np.abs(off).max(), 3)
+                self.assertLess(np.abs(np.diff(sound - equal))[talking[1:] & talking[:-1]].max(), 6)
 
     def test_a_change_after_half_a_minute_makes_no_click(self):
         voice = np.tile(self.smooth_voice(), 9)                 # the file is read in blocks of 30 seconds

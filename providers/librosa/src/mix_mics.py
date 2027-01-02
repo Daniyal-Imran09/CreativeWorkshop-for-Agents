@@ -7,7 +7,6 @@ speaker. The open microphones share one amount of gain, so the noise stays the s
 """
 import json
 import os
-import re
 import subprocess
 import tempfile
 
@@ -17,7 +16,7 @@ import soundfile
 from scipy import ndimage, signal
 
 from fit_music import Stop
-from mic_sync import Stop as ArchiveStop, _streams
+from mic_sync import LEFT_OVER, Stop as ArchiveStop, TURNED, _streams, is_stereo, left_over
 from multicam_media import extract_archive
 
 RATE = 48000
@@ -33,7 +32,7 @@ SHORTEST = 30                           # steps somebody has to speak to count a
 MOST_GAIN = 20.0                        # dB by which a quiet speaker is raised, or a loud one lowered
 QUIET = -120.0                          # dB that stand for silence
 PART, FADE = RATE // 50, RATE // 200    # samples for which left and right are judged, and for a change between two mixes
-LEFT_OVER = 0.01                        # of the energy of the louder channel: with less, the mix has lost the sound
+WEAK = 0.25                             # of that energy: next to a lost part, such a part is taken from the difference too
 
 
 def _two_mixes(path):
@@ -43,7 +42,7 @@ def _two_mixes(path):
     mono = f"aresample={RATE}:ochl=mono:osf=flt"
     process = subprocess.Popen(
         [imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-nostdin", "-i", path, "-filter_complex",
-         f"[0:a:0]asplit[a][b];[a]{mono}[mix];[b]pan=stereo|c0=c0|c1=-1*c1,{mono}[other];"
+         f"[0:a:0]asplit[a][b];[a]{mono}[mix];[b]{TURNED},{mono}[other];"
          "[mix][other]join=inputs=2:channel_layout=stereo:map=0.0-FL|1.0-FR[both]",
          "-map", "[both]", "-t", str(LONGEST + 1), "-f", "f32le", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     try:
@@ -89,8 +88,11 @@ def _weights(hidden, jumps):
 
 def _listen(path, wav):
     """Write a stereo file as one channel. Left and right can be opposite, all the time or for a while, and then the
-    normal mix is silent. Their difference is used there."""
-    hidden, jumps, last = [], [], np.zeros((2, 1), np.float32)
+    normal mix is silent. Their difference is used there.
+
+    Hiss or a small delay leaves a little in the mix, now more and now less than the limit. Going back and forth would
+    make the voice jump, so a lost part takes the weak parts next to it along."""
+    shares, jumps, last = [], [], np.zeros((2, 1), np.float32)
     with soundfile.SoundFile(wav, "w", RATE, 1, subtype="FLOAT") as f:
         for block in _two_mixes(path):
             f.write(block[:, 0])
@@ -99,10 +101,10 @@ def _listen(path, wav):
             leaps = np.abs(np.diff(sides, axis=1, prepend=last))
             last = sides[:, -1:]
             jumps.append(leaps.reshape(2, -1, PART).max(axis=2).T)
-            mix, other = mix.reshape(-1, PART), other.reshape(-1, PART)
-            a, b, both = (np.einsum("ij,ij->i", x, y, dtype=float) for x, y in ((mix, mix), (other, other), (mix, other)))
-            hidden.append(a < LEFT_OVER * (a + b + 2 * np.abs(both)))       # the energy of the louder channel
-    hidden = np.concatenate(hidden) if hidden else np.zeros(1, bool)
+            shares.append(left_over(mix, other, PART))
+    share = np.concatenate(shares) if shares else np.ones(1)
+    runs = ndimage.label(share < WEAK)[0]
+    hidden = np.isin(runs, runs[share < LEFT_OVER])
     if not hidden.any():
         return
     at, weights = _weights(hidden, np.concatenate(jumps))
@@ -122,8 +124,7 @@ def _convert(files, work):
     done = []
     for number, name in enumerate(sorted(files)):
         wav = os.path.join(work, f"mic-{number}.wav")
-        sound = re.search(r": Audio: .*? Hz, ([^,\n]+)", _streams(str(files[name])))
-        if sound and sound[1].strip() in ("stereo", "2 channels", "downmix"):
+        if is_stereo(_streams(str(files[name]))):
             try:
                 _listen(str(files[name]), wav)
             except ValueError:

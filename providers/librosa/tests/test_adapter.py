@@ -524,6 +524,38 @@ class MicSyncTests(unittest.TestCase):
         video, report = self.sync(self.video(heard(scene, 4, 1, 25), "-itsoffset", "1.3"), self.sound("mic.wav", scene))
         self.assertAlmostEqual(report["recording_starts_at_seconds"], -2.7, delta=0.002)
 
+    def sides(self, sound):
+        """The sound with a right side that is upside down, all the time or from an odd moment on."""
+        turned = np.where(np.arange(len(sound)) < 4.0137 * RATE, sound, -sound)
+        return {"opposite": np.stack([sound, -sound], 1), "partly": np.stack([sound, turned], 1)}
+
+    def test_opposite_channels_are_lined_up_like_ordinary_ones(self):
+        scene = talk(40, 7)
+        across = heard(scene, 3, 1, 25)
+        camera, mic = self.video(across), self.sound("mic.wav", scene)
+        wanted = self.sync(camera, mic)[1]["recording_starts_at_seconds"]
+        self.assertAlmostEqual(wanted, -3, delta=0.001)
+        for name, sound in self.sides(scene).items():
+            with self.subTest(recording=name):
+                _, report = self.sync(camera, self.sound("sides.wav", sound))
+                self.assertAlmostEqual(report["recording_starts_at_seconds"], wanted, delta=0.001)
+        for name, sound in self.sides(across).items():
+            with self.subTest(camera=name):
+                _, report = self.sync(self.video(sound, name="sides.mp4"), mic)
+                self.assertAlmostEqual(report["recording_starts_at_seconds"], wanted, delta=0.001)
+
+    def test_ordinary_sound_is_compared_as_before(self):
+        scene = talk(6, 8)
+        for name, sound in {"mono": scene, "equal": np.stack([scene, scene], 1), "left": np.stack([scene, 0 * scene], 1),
+                            "different": np.stack([scene, talk(6, 9)], 1)}.items():
+            for codec in ("pcm_f32le", "pcm_s16le", "pcm_s24le"):
+                with self.subTest(name, codec=codec):
+                    path = self.file("plain.wav")
+                    subprocess.run([FFMPEG, "-v", "error", "-y", "-i", self.sound("in.wav", sound), "-c:a", codec, path], check=True)
+                    before = subprocess.run([FFMPEG, "-v", "error", "-i", path, "-af", f"aresample=async=1:first_pts=0,aresample={RATE}:"
+                                             "out_chlayout=mono:rematrix_maxval=1", "-f", "f32le", "-"], capture_output=True, check=True)
+                    self.assertEqual(mic_sync._decode(path).tobytes(), before.stdout)
+
     def test_report_stops_with_the_picture_when_sound_runs_longer(self):
         scene = talk(16, 1)
         mic = self.sound("mic.wav", scene)
