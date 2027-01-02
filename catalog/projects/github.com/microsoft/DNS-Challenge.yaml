@@ -1,0 +1,25 @@
+source: github.com/microsoft/DNS-Challenge
+name: DNS Challenge (DNSMOS)
+discovered: '2027-01-02'
+via:
+- research:audio
+language: Python
+license: MIT (code); CC-BY-4.0 (documents and other content)
+weights_license: MIT (the speechmos package, which contains the models)
+forms:
+- library
+integration: library
+install: pip install speechmos
+activity:
+  stars: 1494
+  last_push: '2026-11-10'
+  latest_release: none
+  archived: false
+status: integrated
+selected_for:
+- audio.analyze.voice-quality
+notes: 'audio: DNSMOS P.835 rates voice, background and overall quality of speech without the original. The
+  model is 1 MB and runs on the CPU. The same package has models for echo and for lost packets.'
+risks: The training and test recordings of the challenge come under many licences of their own, some of them
+  share-alike. They are not part of the package and are not used here. GitHub shows CC-BY-4.0 for the whole
+  project, but its README puts the code under MIT.

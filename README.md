@@ -228,7 +228,7 @@ Every utility here exists because these people and projects built it first. Than
 <a href="https://github.com/MediaArea"><img src="https://github.com/MediaArea.png?size=52" width="26" height="26" alt="MediaArea" title="MediaArea: MediaInfo · powers 1 utility"></a>
 <a href="https://github.com/MeirKriheli"><img src="https://github.com/MeirKriheli.png?size=52" width="26" height="26" alt="MeirKriheli" title="MeirKriheli: python-bidi · powers 18 utilities"></a>
 <a href="https://github.com/meodai"><img src="https://github.com/meodai.png?size=52" width="26" height="26" alt="meodai" title="meodai: color-names · powers 1 utility"></a>
-<a href="https://github.com/microsoft"><img src="https://github.com/microsoft.png?size=52" width="26" height="26" alt="microsoft" title="microsoft: markitdown · powers 2 utilities"></a>
+<a href="https://github.com/microsoft"><img src="https://github.com/microsoft.png?size=52" width="26" height="26" alt="microsoft" title="microsoft: markitdown, DNS-Challenge · powers 3 utilities"></a>
 <a href="https://github.com/mikedh"><img src="https://github.com/mikedh.png?size=52" width="26" height="26" alt="mikedh" title="mikedh: trimesh · powers 13 utilities"></a>
 <a href="https://github.com/mozman"><img src="https://github.com/mozman.png?size=52" width="26" height="26" alt="mozman" title="mozman: ezdxf · powers 2 utilities"></a>
 <a href="https://github.com/notofonts"><img src="https://github.com/notofonts.png?size=52" width="26" height="26" alt="notofonts" title="notofonts: latin-greek-cyrillic, latin-greek-cyrillic, latin-greek-cyrillic, latin-greek-cyrillic, devanagari · powers 63 utilities"></a>

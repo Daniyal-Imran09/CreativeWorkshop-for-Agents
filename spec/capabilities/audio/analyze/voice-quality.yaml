@@ -1,0 +1,10 @@
+capability: audio.analyze.voice-quality
+version: 1.0.0
+summary: Rate how clean a voice recording sounds, without needing the original, and find its noisiest moments.
+inputs:
+  audio: { type: Audio, primary: true, description: "a recording of speech, from 2 seconds to 60 minutes long. It is for speech only: the scores for music mean nothing" }
+outputs:
+  report: { type: Data, primary: true, description: "scores from about 1 (bad) to 5 for the voice, the background and overall, as averages and in a timeline with one window every 3 seconds. A very clean voice gets about 3.3 overall and 4.1 for the background, not 5. The background is rated clean (3.6 or more), some noise (2.7 to 3.6) or noisy (under 2.7), and the worst moments are where it is noisiest; a clean recording has none. Times are approximate, because each window is 9 seconds long. The scores are a computer's guess, not a listening test. They show noise and echo well, but distortion and phone-quality sound hardly change them, and a short noise can be missed, most of all in the first seconds of the recording. Windows that are almost all silence are left out. The volume of the recording makes no real difference. Under 4 seconds the scores are less sure, and the report says so" }
+settings:
+  worst_moments: { type: integer, minimum: 0, maximum: 20, default: 5, description: "the most noisy moments to list" }
+deterministic: true

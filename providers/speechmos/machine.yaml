@@ -1,0 +1,28 @@
+machine: speechmos
+kind: provider
+implements: provider-protocol@1
+summary: Microsoft's DNSMOS rates how clean a voice recording sounds, with no original to compare it with. It runs on the CPU, and the model comes inside the package.
+
+upstream:
+  repo: https://github.com/microsoft/DNS-Challenge
+  package: pypi:speechmos
+  version: "0.0.1.1"
+  license: MIT
+  forms: [library]
+integration: library
+
+runtime:
+  type: venv
+  python: "3.12"
+  requirements: requirements.txt
+  network: none
+entry: src/adapter.py
+fusable: false
+
+bindings:
+  - audio.analyze.voice-quality@1
+
+version: 0.1.0
+status: experimental
+license: Apache-2.0
+maintainers: []
